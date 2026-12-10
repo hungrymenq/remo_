@@ -1,0 +1,8 @@
+/target/
+/release_app/
+/config/
+/logs/
+/cache/
+*.enc
+.env
+.env.*
