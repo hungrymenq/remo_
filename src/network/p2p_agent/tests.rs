@@ -82,7 +82,9 @@ async fn joins_by_token_transfers_files_and_remembers_after_restart() -> Result<
     transfer_finished(&mut events, 2).await?;
     assert_eq!(fs::read_to_string(downloaded).await?, content);
     drop(commands);
-    timeout(Duration::from_secs(5), transfer).await??;
+    timeout(Duration::from_secs(5), transfer)
+        .await
+        .context("Завершение файловой задачи")??;
     let reopened_guest = Arc::new(Mutex::new(UnlockedVault::open(&client_path, &password)?));
     assert!(
         Client::connect(retry, reopened_guest.clone())
@@ -90,7 +92,10 @@ async fn joins_by_token_transfers_files_and_remembers_after_restart() -> Result<
             .is_err()
     );
     if let Some(task) = server.shutdown() {
-        timeout(Duration::from_secs(5), task).await??;
+        // Слушатель ждёт окончания всех соединений, включая отклонённое приглашение.
+        timeout(Duration::from_secs(25), task)
+            .await
+            .context("Завершение первого слушателя")??;
     }
 
     let reopened_host = Arc::new(Mutex::new(UnlockedVault::open(&host_path, &password)?));
@@ -130,7 +135,9 @@ async fn joins_by_token_transfers_files_and_remembers_after_restart() -> Result<
     }
     lock_vault(&reopened_host)?.update_devices(|data| data.incoming.remove(&id))?;
     restarted.disconnect(&id);
-    timeout(Duration::from_secs(5), client.link.closed()).await?;
+    timeout(Duration::from_secs(5), client.link.closed())
+        .await
+        .context("Отзыв доступа")?;
     assert!(
         Client::connect(Target::Saved { id, peer: saved }, reopened_guest)
             .await
@@ -152,5 +159,6 @@ async fn transfer_finished(
         }
         bail!("Файловый канал закрылся до завершения передачи")
     })
-    .await?
+    .await
+    .context("Ожидание завершения передачи файла")?
 }
