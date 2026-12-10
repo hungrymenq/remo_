@@ -25,8 +25,10 @@ use super::{DESKTOP_STREAM, HostEvent, HostState, lock_vault};
 
 const MESSAGE: u8 = 1;
 const PICTURE: u8 = 2;
+const PASTE: u8 = 3;
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 const MAX_MESSAGE: usize = 8192;
+pub const MAX_PASTE: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -41,6 +43,8 @@ pub enum Notice {
     Ready {
         displays: Vec<Display>,
         control: bool,
+        #[serde(default)]
+        clipboard: bool,
     },
     Status(String),
     End(String),
@@ -84,6 +88,11 @@ pub enum Command {
         down: bool,
     },
     Text(String),
+    #[serde(skip)]
+    Paste {
+        text: String,
+        clipboard: bool,
+    },
     Release,
 }
 
@@ -175,7 +184,22 @@ async fn view(
     output.write_all(&[DESKTOP_STREAM]).await?;
     let send = async {
         while let Some(command) = commands.recv().await {
-            write_json(&mut output, &command).await?;
+            match command {
+                Command::Paste { text, clipboard } => {
+                    if clipboard {
+                        write_packet(&mut output, PASTE, text.as_bytes()).await?;
+                    } else {
+                        let mut remaining = text.as_str();
+                        while !remaining.is_empty() {
+                            let end = remaining.floor_char_boundary(remaining.len().min(1200));
+                            let (chunk, rest) = remaining.split_at(end);
+                            write_json(&mut output, &Command::Text(chunk.to_owned())).await?;
+                            remaining = rest;
+                        }
+                    }
+                }
+                command => write_json(&mut output, &command).await?,
+            }
         }
         output.finish()?;
         Ok::<_, anyhow::Error>(())
@@ -337,6 +361,7 @@ async fn transmit(
             .map(|source| source.display.clone())
             .collect(),
         control,
+        clipboard: true,
     };
     write_json(output, &ready).await?;
 
@@ -354,36 +379,51 @@ async fn transmit(
     let receive = async {
         let mut enabled = false;
         let mut display = 0_u16;
+        let mut input_failed = false;
         loop {
-            let (kind, bytes) = packet(&mut input, MAX_MESSAGE).await?;
-            ensure!(kind == MESSAGE, "Некорректная команда рабочего стола");
-            let command: Command = serde_json::from_slice(&bytes)?;
-            match command {
+            let (kind, bytes) = packet(&mut input, MAX_PASTE).await?;
+            let command = read_command(kind, bytes)?;
+            let outcome = match command {
                 Command::Select(index) if usize::from(index) < screens.len() => {
                     keys.release();
                     display = index;
                     selection.send_replace(index);
+                    continue;
                 }
                 Command::Control(on) => {
                     enabled = on && control;
                     if !enabled {
                         keys.release();
                     }
+                    continue;
                 }
-                Command::Release => keys.release(),
+                Command::Release => {
+                    keys.release();
+                    continue;
+                }
                 event
                     if enabled
                         && matches!(clock.borrow().as_ref(), Some(Capture::Picture{ display: visible, .. }) if *visible == display) =>
                 {
-                    keys.apply(&screens[usize::from(display)], display, event)?;
+                    keys.apply(&screens[usize::from(display)], display, event)
                 }
-                _ => {}
+                _ => continue,
+            };
+            if let Err(error) = outcome {
+                keys.release();
+                if !input_failed {
+                    tracing::debug!(причина = %error, "Ввод временно недоступен, просмотр продолжается");
+                }
+                input_failed = true;
+            } else {
+                input_failed = false;
             }
         }
     };
     let send = async {
         let mut level = 1_usize;
         let mut quick = 0;
+        let mut slow = 0;
         while frames.changed().await.is_ok() {
             let frame = frames.borrow_and_update().clone();
             match frame {
@@ -397,17 +437,26 @@ async fn transmit(
                     })
                     .await
                     .context("Второй ПК перестал получать изображение")??;
-                    if started.elapsed() > Duration::from_millis(90)
-                        || link.rtt() > Duration::from_millis(100)
-                    {
-                        level = level.saturating_sub(1);
+                    let elapsed = started.elapsed();
+                    let rtt = link.rtt();
+                    if elapsed > Duration::from_millis(90) || rtt > Duration::from_millis(120) {
                         quick = 0;
-                    } else if started.elapsed() < Duration::from_millis(20) {
+                        slow += 1;
+                        if slow == 3 {
+                            level = level.saturating_sub(1);
+                            slow = 0;
+                        }
+                    } else if elapsed < Duration::from_millis(20) && rtt < Duration::from_millis(80)
+                    {
+                        slow = 0;
                         quick += 1;
-                        if quick > 45 {
+                        if quick == 90 {
                             level = (level + 1).min(QUALITY.len() - 1);
                             quick = 0;
                         }
+                    } else {
+                        slow = 0;
+                        quick = 0;
                     }
                     quality.send_if_modified(|current| {
                         let target = QUALITY[level];
@@ -451,15 +500,30 @@ async fn header(output: &mut SendStream, kind: u8, len: usize) -> Result<()> {
     Ok(())
 }
 
+fn read_command(kind: u8, bytes: Vec<u8>) -> Result<Command> {
+    match kind {
+        MESSAGE if bytes.len() <= MAX_MESSAGE => Ok(serde_json::from_slice(&bytes)?),
+        PASTE if (1..=MAX_PASTE).contains(&bytes.len()) => Ok(Command::Paste {
+            text: String::from_utf8(bytes)?,
+            clipboard: true,
+        }),
+        _ => bail!("Некорректная команда рабочего стола"),
+    }
+}
+
 async fn write_json(output: &mut SendStream, value: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(value)?;
     ensure!(
         bytes.len() <= MAX_MESSAGE,
         "Сообщение рабочего стола слишком велико"
     );
+    write_packet(output, MESSAGE, &bytes).await
+}
+
+async fn write_packet(output: &mut SendStream, kind: u8, bytes: &[u8]) -> Result<()> {
     timeout(TIMEOUT, async {
-        header(output, MESSAGE, bytes.len()).await?;
-        output.write_all(&bytes).await?;
+        header(output, kind, bytes.len()).await?;
+        output.write_all(bytes).await?;
         Ok::<_, anyhow::Error>(())
     })
     .await
@@ -478,4 +542,40 @@ async fn packet(input: &mut RecvStream, limit: usize) -> Result<(u8, Vec<u8>)> {
         .await
         .context("Поток рабочего стола оборвался")??;
     Ok((kind, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_packets_preserve_multiline_utf8_and_enforce_limits() -> Result<()> {
+        let text = "Привет, Windows! 🖥\n\tвторая строка\n".repeat(1024);
+        let Command::Paste {
+            text: decoded,
+            clipboard: true,
+        } = read_command(PASTE, text.clone().into_bytes())?
+        else {
+            bail!("Ожидался пакет вставки");
+        };
+        assert_eq!(decoded, text);
+        assert!(read_command(PASTE, vec![b'a'; MAX_PASTE + 1]).is_err());
+        assert!(read_command(PASTE, vec![255]).is_err());
+        assert!(read_command(MESSAGE, vec![b'a'; MAX_MESSAGE + 1]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ready_from_an_older_pc_disables_clipboard_packets() -> Result<()> {
+        let old = serde_json::from_str(r#"{"Ready":{"displays":[],"control":true}}"#)?;
+        assert!(matches!(
+            old,
+            Notice::Ready {
+                control: true,
+                clipboard: false,
+                ..
+            }
+        ));
+        Ok(())
+    }
 }

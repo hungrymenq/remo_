@@ -8,7 +8,9 @@ use quinn::Connection;
 use tokio::runtime::Handle;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
-use crate::network::p2p_agent::desktop::{Button, Command, Display, Notice, Picture, Viewer};
+use crate::network::p2p_agent::desktop::{
+    Button, Command, Display, MAX_PASTE, Notice, Picture, Viewer,
+};
 
 #[derive(Default)]
 pub struct Screen {
@@ -18,6 +20,7 @@ pub struct Screen {
     displays: Vec<Display>,
     monitor: u16,
     may_control: bool,
+    clipboard: bool,
     input: Controls,
     state: String,
 }
@@ -38,6 +41,7 @@ impl Screen {
         self.monitor = 0;
         self.input = Controls::default();
         self.may_control = false;
+        self.clipboard = false;
     }
 
     pub fn update(&mut self, ctx: &egui::Context) {
@@ -46,9 +50,14 @@ impl Screen {
         let mut done = false;
         for notice in viewer.notices.try_iter() {
             match notice {
-                Notice::Ready { displays, control } => {
+                Notice::Ready {
+                    displays,
+                    control,
+                    clipboard,
+                } => {
                     self.displays = displays;
                     self.may_control = control;
+                    self.clipboard = clipboard;
                     self.state = "Ожидаю изображение…".to_owned();
                 }
                 Notice::Status(_) => {}
@@ -70,7 +79,11 @@ impl Screen {
         match picture {
             Some(Picture::Frame(frame)) if frame.display == self.monitor => {
                 if let Some(texture) = &mut self.texture {
-                    texture.set(frame.image, egui::TextureOptions::LINEAR);
+                    if texture.resolution() == frame.image.resolution() {
+                        texture.set_partial([0, 0], frame.image, egui::TextureOptions::LINEAR);
+                    } else {
+                        texture.set(frame.image, egui::TextureOptions::LINEAR);
+                    }
                 } else {
                     self.texture = Some(ctx.load_texture(
                         "Экран второго компьютера",
@@ -209,10 +222,22 @@ impl Screen {
                 ui.scope_id().with("ввод в удалённое окно"),
                 Sense::click_and_drag(),
             );
-            if !self.live {
+            if self.live
+                && !input_blocked
+                && self.input.enabled
+                && !self
+                    .input
+                    .process(ui, viewer, rect, hit, self.monitor, self.clipboard)
+            {
+                self.disconnected();
+            } else if let Some(message) = if self.live {
+                self.input.paste_notice
+            } else {
+                Some(self.state.as_str())
+            } {
                 let painter = ui.painter_at(region);
                 let note = painter.layout_no_wrap(
-                    self.state.clone(),
+                    message.to_owned(),
                     FontId::proportional(13.0),
                     Color32::WHITE,
                 );
@@ -223,11 +248,6 @@ impl Screen {
                     Color32::from_black_alpha(190),
                 );
                 painter.galley(position, note, Color32::WHITE);
-            } else if !input_blocked
-                && self.input.enabled
-                && !self.input.process(ui, viewer, rect, hit, self.monitor)
-            {
-                self.disconnected();
             }
         } else {
             ui.label(&self.state);
@@ -243,6 +263,7 @@ struct Controls {
     modifiers: [bool; 3],
     keys: HashSet<Key>,
     buttons: HashSet<Button>,
+    paste_notice: Option<&'static str>,
 }
 
 impl Controls {
@@ -263,6 +284,7 @@ impl Controls {
         rect: Rect,
         hit: egui::Response,
         monitor: u16,
+        clipboard: bool,
     ) -> bool {
         let (window_focused, events, current_modifiers, hover) = ui.input(|input| {
             (
@@ -398,7 +420,13 @@ impl Controls {
                 Event::Text(text) | Event::Ime(egui::ImeEvent::Commit(text)) if !self.physical => {
                     send_text(viewer, &text)
                 }
-                Event::Paste(text) => send_text(viewer, &text),
+                Event::Paste(text) if !text.is_empty() => {
+                    self.paste_notice = (text.len() > MAX_PASTE)
+                        .then_some("Для вставки выберите не более 256 КиБ текста.");
+                    self.paste_notice.is_some()
+                        || (self.sync_modifiers(viewer, Modifiers::NONE)
+                            && viewer.send(Command::Paste { text, clipboard }))
+                }
                 Event::Copy => self.shortcut(viewer, VK_C),
                 Event::Cut => self.shortcut(viewer, VK_X),
                 _ => true,
@@ -571,6 +599,19 @@ mod tests {
 
         screen.present(&ctx, frame(0));
         let id = screen.texture.as_ref().unwrap().id();
+        let mut first = ctx.tex_manager().write().take_delta();
+        let allocated = first.set.iter().any(|(texture, deltas)| {
+            *texture == id && deltas.iter().any(|delta| delta.pos.is_none())
+        });
+        first.clear();
+        assert!(allocated);
+        screen.present(&ctx, frame(0));
+        let mut next = ctx.tex_manager().write().take_delta();
+        let updated = next.set.iter().any(|(texture, deltas)| {
+            *texture == id && deltas.iter().any(|delta| delta.pos == Some([0, 0]))
+        });
+        next.clear();
+        assert!(updated);
         screen.present(&ctx, None);
         assert_eq!(screen.texture.as_ref().unwrap().id(), id);
 

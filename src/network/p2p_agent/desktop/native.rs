@@ -6,12 +6,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use arboard::SetExtWindows;
 use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use windows_capture::{
-    dxgi_duplication_api::{DxgiDuplicationApi, DxgiDuplicationFormat, Error as DxgiError},
+    dxgi_duplication_api::{
+        DxgiDuplicationApi, DxgiDuplicationFormat, DxgiDuplicationFrame, Error as DxgiError,
+    },
     monitor::Monitor,
 };
 use windows_sys::Win32::{
@@ -106,7 +109,7 @@ pub fn capture(
     unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let mut selection = u16::MAX;
     let mut capture = None;
-    let mut rgb = Vec::new();
+    let mut desktop = DesktopImage::default();
     let mut pointer = None;
     let mut stale = false;
     while !stop.is_cancelled() {
@@ -114,6 +117,7 @@ pub fn capture(
         if display != selection {
             capture = None;
             pointer = None;
+            desktop.rgb.clear();
             selection = display;
         }
         if capture.is_none() {
@@ -137,7 +141,7 @@ pub fn capture(
             continue;
         };
         let rotation = api.duplication_desc().Rotation.0;
-        match grab(api, rotation, quality, &mut rgb, &mut pointer) {
+        match grab(api, rotation, quality, &mut desktop, &mut pointer) {
             Ok(Some(jpeg)) => {
                 stale = false;
                 latest.send_replace(Some(Capture::Picture {
@@ -153,6 +157,7 @@ pub fn capture(
                 }
                 capture = None;
                 pointer = None;
+                desktop.rgb.clear();
                 thread::sleep(Duration::from_millis(250));
             }
         }
@@ -166,7 +171,7 @@ fn grab(
     api: &mut DxgiDuplicationApi,
     rotation: i32,
     quality: Quality,
-    rgb: &mut Vec<u8>,
+    desktop: &mut DesktopImage,
     pointer: &mut Option<(i32, i32)>,
 ) -> Result<Option<Vec<u8>>> {
     let mut frame = match api.acquire_next_frame(90) {
@@ -175,6 +180,7 @@ fn grab(
         Err(error) => return Err(error.into()),
     };
     let info = frame.frame_info();
+    let previous = *pointer;
     if info.LastMouseUpdateTime != 0 {
         let cursor = info.PointerPosition;
         *pointer = cursor
@@ -182,60 +188,99 @@ fn grab(
             .as_bool()
             .then_some((cursor.Position.x, cursor.Position.y));
     }
-    let mut buffer = frame.buffer()?;
-    let (width, height, pitch) = (buffer.width(), buffer.height(), buffer.row_pitch() as usize);
-    let format = buffer.format();
-    let (oriented_width, oriented_height) = if matches!(rotation, 2 | 4) {
-        (height, width)
-    } else {
-        (width, height)
-    };
-    ensure!(width > 0 && height > 0, "Кадр монитора пуст");
-    let factor = f64::from(quality.side) / f64::from(oriented_width.max(oriented_height));
-    let target_width = (f64::from(oriented_width) * factor.min(1.0))
-        .round()
-        .max(1.0) as u32;
-    let target_height = (f64::from(oriented_height) * factor.min(1.0))
-        .round()
-        .max(1.0) as u32;
-    let raw = buffer.as_raw_buffer();
-    ensure!(
-        pitch >= width as usize * 4 && raw.len() >= pitch * height as usize,
-        "Повреждён буфер захвата"
-    );
-    rgb.clear();
-    rgb.reserve(target_width as usize * target_height as usize * 3);
-    for row in 0..target_height {
-        let y = row * oriented_height / target_height;
-        for column in 0..target_width {
-            let x = column * oriented_width / target_width;
-            let (source_x, source_y) = match rotation {
-                2 => (y, height - 1 - x),
-                3 => (width - 1 - x, height - 1 - y),
-                4 => (width - 1 - y, x),
-                _ => (x, y),
-            };
-            let at = source_y as usize * pitch + source_x as usize * 4;
-            if format == DxgiDuplicationFormat::Bgra8 {
-                rgb.extend_from_slice(&[raw[at + 2], raw[at + 1], raw[at]]);
-            } else {
-                rgb.extend_from_slice(&raw[at..at + 3]);
+    if info.LastPresentTime != 0 {
+        desktop.update(&mut frame, rotation, quality.side)?;
+    } else if *pointer == previous || desktop.rgb.is_empty() {
+        return Ok(None);
+    }
+    // При обновлении только указателя сохраняем содержимое предыдущего кадра.
+    desktop.encode(*pointer, quality.jpeg).map(Some)
+}
+
+#[derive(Default)]
+struct DesktopImage {
+    rgb: Vec<u8>,
+    with_pointer: Vec<u8>,
+    size: [u32; 2],
+    scale: f64,
+}
+
+impl DesktopImage {
+    fn update(
+        &mut self,
+        frame: &mut DxgiDuplicationFrame<'_>,
+        rotation: i32,
+        side: u32,
+    ) -> Result<()> {
+        let mut buffer = frame.buffer()?;
+        let (width, height, pitch) = (buffer.width(), buffer.height(), buffer.row_pitch() as usize);
+        let format = buffer.format();
+        let (oriented_width, oriented_height) = if matches!(rotation, 2 | 4) {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        ensure!(width > 0 && height > 0, "Кадр монитора пуст");
+        let factor = f64::from(side) / f64::from(oriented_width.max(oriented_height));
+        let target_width = (f64::from(oriented_width) * factor.min(1.0))
+            .round()
+            .max(1.0) as u32;
+        let target_height = (f64::from(oriented_height) * factor.min(1.0))
+            .round()
+            .max(1.0) as u32;
+        let raw = buffer.as_raw_buffer();
+        ensure!(
+            pitch >= width as usize * 4 && raw.len() >= pitch * height as usize,
+            "Повреждён буфер захвата"
+        );
+        self.rgb.clear();
+        self.rgb
+            .reserve(target_width as usize * target_height as usize * 3);
+        for row in 0..target_height {
+            let y = row * oriented_height / target_height;
+            for column in 0..target_width {
+                let x = column * oriented_width / target_width;
+                let (source_x, source_y) = match rotation {
+                    2 => (y, height - 1 - x),
+                    3 => (width - 1 - x, height - 1 - y),
+                    4 => (width - 1 - y, x),
+                    _ => (x, y),
+                };
+                let at = source_y as usize * pitch + source_x as usize * 4;
+                if format == DxgiDuplicationFormat::Bgra8 {
+                    self.rgb
+                        .extend_from_slice(&[raw[at + 2], raw[at + 1], raw[at]]);
+                } else {
+                    self.rgb.extend_from_slice(&raw[at..at + 3]);
+                }
             }
         }
+        self.size = [target_width, target_height];
+        self.scale = factor.min(1.0);
+        Ok(())
     }
-    if let Some((x, y)) = *pointer {
-        let x = (f64::from(x) * factor.min(1.0)).round() as i32;
-        let y = (f64::from(y) * factor.min(1.0)).round() as i32;
-        draw_pointer(rgb, target_width, target_height, x, y);
+
+    fn encode(&mut self, pointer: Option<(i32, i32)>, quality: u8) -> Result<Vec<u8>> {
+        let [width, height] = self.size;
+        let rgb = if let Some((x, y)) = pointer {
+            self.with_pointer.clear();
+            self.with_pointer.extend_from_slice(&self.rgb);
+            let x = (f64::from(x) * self.scale).round() as i32;
+            let y = (f64::from(y) * self.scale).round() as i32;
+            draw_pointer(&mut self.with_pointer, width, height, x, y);
+            self.with_pointer.as_slice()
+        } else {
+            self.rgb.as_slice()
+        };
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, quality).encode(
+            rgb,
+            width,
+            height,
+            ExtendedColorType::Rgb8,
+        )?;
+        Ok(jpeg)
     }
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, quality.jpeg).encode(
-        rgb,
-        target_width,
-        target_height,
-        ExtendedColorType::Rgb8,
-    )?;
-    Ok(Some(jpeg))
 }
 
 fn draw_pointer(rgb: &mut [u8], width: u32, height: u32, x: i32, y: i32) {
@@ -332,11 +377,62 @@ impl Input {
                         ));
                     }
                 }
-                send(&events)?;
+                self.without_modifiers(events)?;
             }
+            Command::Paste { text, .. } => self.paste(&text)?,
             _ => {}
         }
         Ok(())
+    }
+
+    fn paste(&self, text: &str) -> Result<()> {
+        arboard::Clipboard::new()
+            .and_then(|mut clipboard| {
+                clipboard
+                    .set()
+                    .exclude_from_monitoring()
+                    .text(windows_lines(text))
+            })
+            .context("Не удалось записать текст в буфер второго компьютера")?;
+        let result = self.without_modifiers([
+            key(VK_CONTROL, 0, false, true, false),
+            key(VK_V, 0, false, true, false),
+            key(VK_V, 0, false, false, false),
+            key(VK_CONTROL, 0, false, false, false),
+        ]);
+        if result.is_err() {
+            let _ = send(&[
+                key(VK_V, 0, false, false, false),
+                key(VK_CONTROL, 0, false, false, false),
+            ]);
+        }
+        result
+    }
+
+    fn without_modifiers(&self, input: impl IntoIterator<Item = INPUT>) -> Result<()> {
+        let modifiers = self.keys.iter().copied().filter(|(code, _)| {
+            matches!(
+                *code,
+                VK_CONTROL
+                    | VK_LCONTROL
+                    | VK_RCONTROL
+                    | VK_SHIFT
+                    | VK_LSHIFT
+                    | VK_RSHIFT
+                    | VK_MENU
+                    | VK_LMENU
+                    | VK_RMENU
+                    | VK_LWIN
+                    | VK_RWIN
+            )
+        });
+        let events: Vec<_> = modifiers
+            .clone()
+            .map(|(code, extended)| key(code, 0, extended, false, false))
+            .chain(input)
+            .chain(modifiers.map(|(code, extended)| key(code, 0, extended, true, false)))
+            .collect();
+        send(&events)
     }
 
     pub fn release(&mut self) {
@@ -352,6 +448,10 @@ impl Input {
         );
         let _ = send(&events);
     }
+}
+
+fn windows_lines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
 impl Drop for Input {
@@ -450,4 +550,33 @@ fn send(events: &[INPUT]) -> Result<()> {
         "Windows не приняла удалённый ввод в этом окне"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_keeps_cyrillic_and_windows_line_endings() {
+        assert_eq!(
+            windows_lines("Привет\r\n\tвторая строка\n🖥"),
+            "Привет\r\n\tвторая строка\r\n🖥"
+        );
+    }
+
+    #[test]
+    fn cursor_updates_keep_the_underlying_desktop_pixels() -> Result<()> {
+        let mut desktop = DesktopImage {
+            rgb: vec![130; 32 * 32 * 3],
+            size: [32, 32],
+            scale: 1.0,
+            ..Default::default()
+        };
+        let clean = desktop.encode(None, 65)?;
+        let first = desktop.encode(Some((1, 1)), 65)?;
+        let moved = desktop.encode(Some((17, 1)), 65)?;
+        assert_ne!(first, moved);
+        assert_eq!(desktop.encode(None, 65)?, clean);
+        Ok(())
+    }
 }
