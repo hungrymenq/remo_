@@ -11,10 +11,12 @@ echo [1] Обновить код и собрать
 echo [2] Создать коммит и отправить
 echo [3] Проверить обновления в Git
 echo [4] Собрать
+echo [5] Опубликовать новый релиз
 echo [0] Выйти
-choice /c 12340 /n /m "Выбор: "
-if errorlevel 6 goto failed
-if errorlevel 5 exit /b 0
+choice /c 123450 /n /m "Выбор: "
+if errorlevel 7 goto failed
+if errorlevel 6 exit /b 0
+if errorlevel 5 goto release
 if errorlevel 4 goto build
 if errorlevel 3 goto check
 if errorlevel 2 goto push
@@ -42,6 +44,11 @@ goto menu
 
 :build
 powershell -NoProfile -File "%~dp0build.ps1"
+if errorlevel 1 goto failed
+goto menu
+
+:release
+powershell -NoProfile -File "%~dp0release.ps1"
 if errorlevel 1 goto failed
 goto menu
 

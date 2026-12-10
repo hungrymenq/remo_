@@ -31,7 +31,7 @@ try {
     }
     Write-Host "Сборка remote-nexus. Задач Cargo: $Jobs."
     Invoke-Cargo -CargoArgs @('build', '--release', '--locked', '--jobs', $Jobs)
-    $releaseDirectory = Join-Path $projectRoot 'release_app'
+    $releaseDirectory = Join-Path $projectRoot 'release_app/sidebar'
     New-Item -ItemType Directory -Path $releaseDirectory -Force | Out-Null
     $destination = Join-Path $releaseDirectory $artifact
     Copy-Item -LiteralPath (Join-Path $buildDirectory "release/$artifact") -Destination $destination -Force

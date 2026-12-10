@@ -25,7 +25,7 @@
 | [src/updater/mod.rs](src/updater/mod.rs), [release.yml](.github/workflows/release.yml) | Проверка GitHub Releases, установка и упаковка для Windows/Linux |
 | [pane.rs](src/ui/file_manager/pane.rs), [queue.rs](src/ui/file_manager/queue.rs), [chrome.rs](src/ui/file_manager/chrome.rs) | Таблицы и навигация, групповая очередь, цвета и иконки |
 | [src/tray/mod.rs](src/tray/mod.rs), [assets/instruction_ru.md](assets/instruction_ru.md) | Системный трей и встроенное руководство |
-| [build.ps1](scripts/build.ps1), [git-sync.bat](scripts/git-sync.bat), [update.ps1](scripts/update.ps1), [push.ps1](scripts/push.ps1) | Сборка с очисткой и команды разработчика |
+| [build.ps1](scripts/build.ps1), [git-sync.bat](scripts/git-sync.bat), [update.ps1](scripts/update.ps1), [push.ps1](scripts/push.ps1), [release.ps1](scripts/release.ps1) | Сборка с очисткой, обновление исходников, отправка кода и публикация релиза по тегу |
 
 ## Карта планируемого кода
 
