@@ -22,7 +22,7 @@ if errorlevel 1 goto update
 goto failed
 
 :update
-powershell -NoProfile -File "%~dp0update.ps1"
+powershell -NoProfile -File "%~dp0update.ps1" -Build
 if errorlevel 1 goto failed
 goto menu
 

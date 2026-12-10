@@ -1,4 +1,5 @@
-mod chrome;
+pub(super) mod chrome;
+pub(crate) use chrome::Icon;
 mod pane;
 mod queue;
 

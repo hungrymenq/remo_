@@ -17,6 +17,7 @@ pub struct Panel {
     token: Option<SecretString>,
     state: String,
     invalid: bool,
+    listening: bool,
     draft_port: Option<u16>,
 }
 
@@ -39,6 +40,7 @@ impl Panel {
         self.token = None;
         self.state.clear();
         self.invalid = false;
+        self.listening = false;
         if !settings.mcp_enabled {
             return;
         }
@@ -90,9 +92,32 @@ impl Panel {
     }
 
     pub fn stop(&mut self) -> Option<JoinHandle<()>> {
+        self.listening = false;
         let server = self.server.take()?;
         server.stop.cancel();
         Some(server.task)
+    }
+
+    pub fn update(&mut self, port: u16) {
+        if let Some(server) = &self.server {
+            for event in server.events.try_iter() {
+                match event {
+                    Ok(()) => {
+                        self.listening = true;
+                        self.state = format!("http://127.0.0.1:{port}/mcp");
+                    }
+                    Err(error) => {
+                        self.state = error;
+                        self.invalid = true;
+                        self.listening = false;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn listening(&self) -> bool {
+        self.listening
     }
 
     pub fn show(
@@ -102,17 +127,6 @@ impl Panel {
         settings: Settings,
         unlocked: bool,
     ) -> Option<Settings> {
-        if let Some(server) = &self.server {
-            for event in server.events.try_iter() {
-                match event {
-                    Ok(()) => self.state = format!("http://127.0.0.1:{}/mcp", settings.mcp_port),
-                    Err(error) => {
-                        self.state = error;
-                        self.invalid = true;
-                    }
-                }
-            }
-        }
         ui.heading("Подключение MCP");
         if !unlocked {
             ui.small("Разблокируйте хранилище, чтобы настроить MCP.");
@@ -145,18 +159,22 @@ impl Panel {
             } else {
                 ui.small(&self.state);
             }
-            ui.horizontal(|ui| {
-                if let Some(token) = &self.token
-                    && ui.button("Скопировать для Cursor").clicked()
-                {
-                    self.copy(ui, paths, Some((settings.mcp_port, token)));
-                }
-                if ui.button("Скопировать для Claude Desktop").clicked() {
-                    self.copy(ui, paths, None);
-                }
-            });
+            self.configuration(ui, paths, settings.mcp_port);
         }
         changed.then_some(proposed)
+    }
+
+    pub fn configuration(&self, ui: &mut egui::Ui, paths: &Paths, port: u16) {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(token) = &self.token
+                && ui.button("Скопировать для Cursor").clicked()
+            {
+                self.copy(ui, paths, Some((port, token)));
+            }
+            if ui.button("Скопировать для Claude Desktop").clicked() {
+                self.copy(ui, paths, None);
+            }
+        });
     }
 
     fn copy(&self, ui: &egui::Ui, paths: &Paths, http: Option<(u16, &SecretString)>) {

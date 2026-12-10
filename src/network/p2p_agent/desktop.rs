@@ -2,7 +2,11 @@ mod native;
 
 use std::{
     io::Cursor,
-    sync::{Arc, Mutex, mpsc as sync},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc as sync,
+    },
     time::{Duration, Instant},
 };
 
@@ -88,10 +92,16 @@ pub struct Frame {
     pub image: egui::ColorImage,
 }
 
+pub enum Picture {
+    Frame(Frame),
+    Paused(String),
+}
+
 pub struct Viewer {
     commands: mpsc::Sender<Command>,
     pub notices: sync::Receiver<Notice>,
-    pub frame: Arc<Mutex<Option<Frame>>>,
+    picture: Arc<Mutex<Option<Picture>>>,
+    visible: Arc<AtomicBool>,
     stop: CancellationToken,
 }
 
@@ -99,15 +109,17 @@ impl Viewer {
     pub fn start(link: Connection, runtime: &tokio::runtime::Handle, ctx: egui::Context) -> Self {
         let stop = CancellationToken::new();
         let cancel = stop.clone();
-        let frame = Arc::new(Mutex::new(None));
-        let latest = frame.clone();
+        let picture = Arc::new(Mutex::new(None));
+        let latest = picture.clone();
+        let visible = Arc::new(AtomicBool::new(true));
+        let repaint = visible.clone();
         let (commands, mut incoming) = mpsc::channel(128);
         let (notices, receiver) = sync::channel();
         runtime.spawn(async move {
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
-                result = view(link, &mut incoming, &notices, &latest, &ctx) => result,
+                result = view(link, &mut incoming, &notices, &latest, &repaint, &ctx) => result,
             };
             if let Err(error) = result {
                 let _ = notices.send(Notice::End(error.to_string()));
@@ -117,9 +129,18 @@ impl Viewer {
         Self {
             commands,
             notices: receiver,
-            frame,
+            picture,
+            visible,
             stop,
         }
+    }
+
+    pub fn take_picture(&self) -> Option<Picture> {
+        self.picture.try_lock().ok()?.take()
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        self.visible.store(visible, Ordering::Relaxed);
     }
 
     pub fn send(&self, command: Command) -> bool {
@@ -144,7 +165,8 @@ async fn view(
     link: Connection,
     commands: &mut mpsc::Receiver<Command>,
     notices: &sync::Sender<Notice>,
-    frame: &Mutex<Option<Frame>>,
+    picture: &Mutex<Option<Picture>>,
+    visible: &AtomicBool,
     gui: &egui::Context,
 ) -> Result<()> {
     let (mut output, mut input) = timeout(TIMEOUT, link.open_bi())
@@ -163,28 +185,40 @@ async fn view(
             let (kind, bytes) = packet(&mut input, MAX_FRAME)
                 .await
                 .context("Поток рабочего стола завершён")?;
-            match kind {
+            let update = match kind {
                 MESSAGE => {
                     ensure!(
                         bytes.len() <= MAX_MESSAGE,
                         "Сообщение рабочего стола слишком велико"
                     );
                     let notice: Notice = serde_json::from_slice(&bytes)?;
-                    let terminal = matches!(notice, Notice::End(_));
-                    let _ = notices.send(notice);
-                    gui.request_repaint();
-                    if terminal {
-                        return Ok(());
+                    match notice {
+                        Notice::Status(text) => Picture::Paused(text),
+                        notice => {
+                            let terminal = matches!(notice, Notice::End(_));
+                            let _ = notices.send(notice);
+                            gui.request_repaint();
+                            if terminal {
+                                return Ok(());
+                            }
+                            continue;
+                        }
                     }
                 }
-                PICTURE => {
-                    let image = tokio::task::spawn_blocking(move || decode(bytes)).await??;
-                    if let Ok(mut latest) = frame.lock() {
-                        *latest = Some(image);
+                PICTURE => match tokio::task::spawn_blocking(move || decode(bytes)).await? {
+                    Ok(frame) => Picture::Frame(frame),
+                    Err(error) => {
+                        tracing::debug!(причина = %error, "Кадр рабочего стола пропущен");
+                        continue;
                     }
-                    gui.request_repaint();
-                }
+                },
                 _ => bail!("Неизвестное сообщение рабочего стола"),
+            };
+            if let Ok(mut latest) = picture.lock() {
+                *latest = Some(update);
+            }
+            if visible.load(Ordering::Relaxed) {
+                gui.request_repaint();
             }
         }
     };

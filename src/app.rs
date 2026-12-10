@@ -3,10 +3,7 @@ use std::sync::{
     mpsc::{self, Receiver, Sender},
 };
 
-use eframe::egui::{
-    self, Align, Align2, CentralPanel, Context, Frame, Key, Layout, Margin, Panel, RichText,
-    ViewportCommand,
-};
+use eframe::egui::{self, CentralPanel, Context, Frame, Key, Margin, ViewportCommand};
 use secrecy::SecretString;
 use tokio::runtime::Handle;
 
@@ -20,6 +17,10 @@ use crate::{
     ui::{login::Login, mcp, theme, workspace::Workspace},
     updater::{self, Available},
 };
+
+mod shell;
+
+use shell::Dialog;
 
 enum Event {
     Vault(Result<UnlockedVault, vault::Error>),
@@ -56,8 +57,11 @@ pub struct Desktop {
     autostart: Option<bool>,
     autostart_pending: bool,
     settings_error: Option<String>,
-    show_settings: bool,
-    show_instruction: bool,
+    dialog: Option<Dialog>,
+    collapsed: bool,
+    #[cfg(feature = "agent")]
+    peer_active: bool,
+    reveal_fullscreen: bool,
     fullscreen: bool,
     quitting: bool,
     workspace: Workspace,
@@ -103,8 +107,11 @@ impl Desktop {
             autostart: None,
             autostart_pending: false,
             settings_error: None,
-            show_settings: false,
-            show_instruction: false,
+            dialog: None,
+            collapsed: false,
+            #[cfg(feature = "agent")]
+            peer_active: false,
+            reveal_fullscreen: false,
             fullscreen: false,
             quitting: false,
             workspace,
@@ -215,13 +222,21 @@ impl Desktop {
                             self.vault = Some(vault);
                             self.creating_vault = false;
                             tracing::info!("Хранилище разблокировано");
-                            self.show_settings = false;
-                            self.show_instruction = false;
+                            self.dialog = None;
                             if self.fullscreen {
                                 self.toggle_fullscreen(ctx);
                             }
                             #[cfg(feature = "agent")]
-                            let minimize = self.devices.should_minimize();
+                            let minimize = {
+                                use crate::config::devices::StartMode;
+                                self.peer_active = self.devices.has_selection();
+                                self.dialog = match self.settings.device_mode {
+                                    StartMode::Receive => Some(Dialog::MyToken),
+                                    StartMode::Connect if !self.peer_active => Some(Dialog::Token),
+                                    _ => None,
+                                };
+                                self.devices.should_minimize()
+                            };
                             #[cfg(not(feature = "agent"))]
                             let minimize = true;
                             if minimize {
@@ -288,138 +303,8 @@ impl Desktop {
 
     fn toggle_fullscreen(&mut self, ctx: &Context) {
         self.fullscreen = !self.fullscreen;
+        self.reveal_fullscreen = false;
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
-    }
-
-    fn header(&mut self, ui: &mut egui::Ui) {
-        let frame = Frame::new()
-            .fill(ui.visuals().window_fill())
-            .inner_margin(Margin::symmetric(20, 10));
-        Panel::top("панель").frame(frame).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("remote-nexus").size(20.0));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Настройки").clicked() {
-                        self.show_settings = true;
-                    }
-                    if ui.button("Инструкция").clicked() {
-                        self.show_instruction = true;
-                    }
-                });
-            });
-            #[cfg(feature = "agent")]
-            self.devices.nav(ui);
-            if let Some(version) = self
-                .update
-                .as_ref()
-                .map(|update| update.version.to_string())
-            {
-                ui.horizontal(|ui| {
-                    ui.label(format!("Доступно обновление {version}"));
-                    if self.installing_update {
-                        ui.spinner();
-                        ui.label("Устанавливаю…");
-                    } else if ui.button("Установить и перезапустить").clicked()
-                    {
-                        self.install_update(ui.ctx());
-                    }
-                });
-                if let Some(error) = &self.update_message {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
-            }
-        });
-    }
-
-    fn settings_window(&mut self, ctx: &Context) {
-        let mut open = self.show_settings;
-        egui::Window::new("Настройки").open(&mut open).resizable(false).vscroll(true).default_width(410.0).show(ctx, |ui| {
-            let mut theme = self.settings;
-            if ui.checkbox(&mut theme.light_theme, "Светлая тема").changed() {
-                match theme.save(&self.paths) {
-                    Ok(()) => {
-                        self.settings = theme;
-                        theme::apply(ctx, theme.light_theme);
-                    }
-                    Err(error) => {
-                        self.settings_error = Some(error.to_string());
-                        tracing::warn!(причина = %format_args!("{error:#}"), "Не удалось сохранить тему");
-                    }
-                }
-            }
-            ui.separator();
-            let mut enabled = self.autostart.unwrap_or_default();
-            let checkbox = egui::Checkbox::new(&mut enabled, "Запускать при входе в систему");
-            if ui.add_enabled(self.autostart.is_some() && !self.autostart_pending, checkbox).changed() {
-                self.query_autostart(ctx, Some(enabled));
-            }
-            if self.autostart_pending {
-                ui.spinner();
-            } else if self.autostart.is_none() && ui.button("Проверить автозапуск снова").clicked() {
-                self.query_autostart(ctx, None);
-            }
-            if let Some(error) = &self.settings_error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            ui.separator();
-            if let Some(settings) = self.mcp.show(ui, &self.paths, self.settings, self.vault.is_some())
-                && let Some(vault) = &self.vault
-            {
-                match settings.save(&self.paths) {
-                    Ok(()) => {
-                        self.settings_error = None;
-                        self.settings = settings;
-                        self.mcp.configure(ctx, &self.runtime, &self.paths, settings, vault);
-                    }
-                    Err(error) => self.settings_error = Some(error.to_string()),
-                }
-            }
-            #[cfg(feature = "agent")]
-            if self.vault.is_some() {
-                ui.separator();
-                let mut choice = self.settings;
-                self.devices.settings(ui, &mut choice);
-                if choice != self.settings {
-                    match choice.save(&self.paths) {
-                        Ok(()) => {
-                            self.settings = choice;
-                            self.settings_error = None;
-                            self.devices.configure(choice);
-                        }
-                        Err(error) => self.settings_error = Some(error.to_string()),
-                    }
-                }
-            }
-            ui.separator();
-            if ui.add_enabled(!self.checking_update && !self.installing_update, egui::Button::new("Проверить обновления")).clicked() {
-                self.check_update(ctx);
-            }
-            if self.checking_update {
-                ui.spinner();
-            } else if self.update.is_none() && let Some(message) = &self.update_message {
-                ui.small(message);
-            }
-        });
-        self.show_settings = open;
-    }
-
-    fn instruction_window(&mut self, ctx: &Context) {
-        egui::Window::new("Инструкция")
-            .open(&mut self.show_instruction)
-            .default_width(530.0)
-            .vscroll(true)
-            .show(ctx, |ui| {
-                for line in include_str!("../assets/instruction_ru.md").lines() {
-                    if let Some(heading) = line.strip_prefix("## ") {
-                        ui.heading(heading);
-                    } else if !line.is_empty() {
-                        ui.label(line);
-                    }
-                }
-                ui.separator();
-                ui.label(format!("Версия {}", env!("CARGO_PKG_VERSION")));
-                ui.label(format!("Ревизия {}", env!("GIT_HASH")));
-            });
     }
 }
 
@@ -437,8 +322,14 @@ impl eframe::App for Desktop {
 
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.receive_events(ctx);
+        self.mcp.update(self.settings.mcp_port);
         #[cfg(feature = "agent")]
-        self.devices.update();
+        {
+            self.devices.update();
+            if !ctx.input(|input| input.focused) {
+                self.devices.release_input();
+            }
+        }
         if let Some(vault) = &self.vault
             && let Ok(mut vault) = vault.lock()
         {
@@ -503,43 +394,48 @@ impl eframe::App for Desktop {
         }) {
             self.toggle_fullscreen(&ctx);
         }
-        if !self.fullscreen {
-            self.header(ui);
+        if self.fullscreen {
+            self.fullscreen_overlay(&ctx);
         }
-        #[cfg(feature = "agent")]
-        let show_devices =
-            self.vault.is_some() && self.devices.mode != crate::config::devices::StartMode::Ssh;
-        #[cfg(not(feature = "agent"))]
-        let show_devices = false;
-        if show_devices {
-            #[cfg(feature = "agent")]
-            if self.devices.show(ui, self.fullscreen) {
-                self.toggle_fullscreen(&ctx);
-            }
-        } else if let Some(vault) = &self.vault
-            && let Ok(mut vault) = vault.lock()
-        {
-            self.workspace
-                .show(ui, &self.runtime, &mut vault, self.fullscreen);
-        } else {
-            CentralPanel::default().show(ui, |ui| {
-                if let Some(password) = self.login.show(ui, self.creating_vault) {
+        if !self.fullscreen {
+            self.sidebar(ui);
+        }
+        CentralPanel::default()
+            .frame(
+                Frame::central_panel(ui.style()).inner_margin(Margin::same(if self.fullscreen {
+                    0
+                } else {
+                    6
+                })),
+            )
+            .show(ui, |ui| {
+                #[cfg(feature = "agent")]
+                if self.vault.is_some() && self.peer_active {
+                    if self.devices.show(
+                        ui,
+                        self.fullscreen,
+                        self.dialog.is_some()
+                            || self.reveal_fullscreen
+                            || self.workspace.dialog_open(),
+                    ) {
+                        self.toggle_fullscreen(&ctx);
+                    }
+                    return;
+                }
+                if let Some(vault) = &self.vault
+                    && let Ok(vault) = vault.lock()
+                {
+                    self.workspace
+                        .show(ui, &self.runtime, &vault, self.fullscreen);
+                } else if let Some(password) = self.login.show(ui, self.creating_vault) {
                     self.open_vault(&ctx, password);
                 }
             });
+        self.modal(&ctx);
+        if let Some(vault) = &self.vault
+            && let Ok(mut vault) = vault.lock()
+        {
+            self.workspace.dialogs(&ctx, &self.runtime, &mut vault);
         }
-        if self.fullscreen {
-            egui::Area::new(egui::Id::unique("выход из полноэкранного режима"))
-                .order(egui::Order::Foreground)
-                .anchor(Align2::CENTER_TOP, [0.0, 10.0])
-                .show(&ctx, |ui| {
-                    if ui.button("Выйти из полноэкранного режима · F11").clicked()
-                    {
-                        self.toggle_fullscreen(&ctx);
-                    }
-                });
-        }
-        self.instruction_window(&ctx);
-        self.settings_window(&ctx);
     }
 }

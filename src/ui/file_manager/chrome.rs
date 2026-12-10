@@ -201,6 +201,14 @@ pub enum Icon {
     Refresh,
     ChevronDown,
     ChevronUp,
+    Menu,
+    Add,
+    #[cfg(feature = "agent")]
+    Key,
+    Settings,
+    Close,
+    #[cfg(all(windows, feature = "remote-screen"))]
+    Fullscreen,
 }
 
 impl Icon {
@@ -345,6 +353,37 @@ impl Icon {
             }
             Self::ChevronDown => path(&[(4.0, 6.5), (8.0, 10.5), (12.0, 6.5)]),
             Self::ChevronUp => path(&[(4.0, 9.5), (8.0, 5.5), (12.0, 9.5)]),
+            Self::Menu => {
+                box_at((1.5, 2.0), (14.5, 14.0));
+                path(&[(6.0, 2.0), (6.0, 14.0)]);
+            }
+            Self::Add => {
+                path(&[(3.0, 8.0), (13.0, 8.0)]);
+                path(&[(8.0, 3.0), (8.0, 13.0)]);
+            }
+            #[cfg(feature = "agent")]
+            Self::Key => {
+                painter.circle_stroke(at((5.0, 5.0)), 3.0, stroke);
+                path(&[(7.3, 7.3), (13.5, 13.5), (15.0, 12.0)]);
+                path(&[(10.7, 10.7), (12.3, 9.1)]);
+            }
+            Self::Settings => {
+                for y in [4.0, 8.0, 12.0] {
+                    path(&[(2.0, y), (14.0, y)]);
+                    painter.circle_filled(at((if y == 8.0 { 10.5 } else { 5.5 }, y)), 2.0, color);
+                }
+            }
+            Self::Close => {
+                path(&[(4.0, 4.0), (12.0, 12.0)]);
+                path(&[(12.0, 4.0), (4.0, 12.0)]);
+            }
+            #[cfg(all(windows, feature = "remote-screen"))]
+            Self::Fullscreen => {
+                path(&[(2.0, 6.0), (2.0, 2.0), (6.0, 2.0)]);
+                path(&[(10.0, 2.0), (14.0, 2.0), (14.0, 6.0)]);
+                path(&[(14.0, 10.0), (14.0, 14.0), (10.0, 14.0)]);
+                path(&[(6.0, 14.0), (2.0, 14.0), (2.0, 10.0)]);
+            }
         }
     }
 }

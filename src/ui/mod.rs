@@ -5,6 +5,7 @@ pub mod login;
 pub mod mcp;
 #[cfg(all(windows, feature = "remote-screen"))]
 pub mod remote_screen;
+pub mod session_nav;
 pub mod sidebar;
 pub mod terminal;
 pub mod theme;

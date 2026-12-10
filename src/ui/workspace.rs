@@ -5,12 +5,13 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use eframe::egui::{self, Color32, Frame, Panel, Rect, Stroke};
+use eframe::egui::{self, Color32, Rect, Stroke};
 use tokio::runtime::Handle;
 
 use super::{
-    file_manager::{Files, format_rate},
-    sidebar::{self, Edit, Save},
+    file_manager::{Files, chrome::Icon, format_rate},
+    session_nav::{self, Action, Card},
+    sidebar::{CredentialInput, Edit, Save},
     terminal::Terminal,
     theme,
 };
@@ -120,13 +121,13 @@ impl View {
         }
     }
 
+    fn tabs(&mut self, ui: &mut egui::Ui) {
+        ui.selectable_value(&mut self.tab, Tab::Terminal, "Терминал");
+        ui.selectable_value(&mut self.tab, Tab::Files, "Файлы");
+        ui.selectable_value(&mut self.tab, Tab::Monitor, "Мониторинг");
+    }
+
     fn show(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Terminal, "Терминал");
-            ui.selectable_value(&mut self.tab, Tab::Files, "Файлы");
-            ui.selectable_value(&mut self.tab, Tab::Monitor, "Мониторинг");
-        });
-        ui.separator();
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -287,76 +288,52 @@ impl Workspace {
             .collect()
     }
 
+    pub fn open_add(&mut self) {
+        if self.pending.is_none() {
+            self.editor = Some(Edit::new(None, false));
+        }
+    }
+
+    #[cfg(feature = "agent")]
+    pub fn dialog_open(&self) -> bool {
+        self.editor.is_some() || self.deleting.is_some() || !self.trust.is_empty()
+    }
+
+    pub fn cards(&mut self, ui: &mut egui::Ui, compact: bool, active: bool) -> bool {
+        let mut selected = false;
+        for host in &self.hosts {
+            let card = Card {
+                title: &host.label,
+                protocol: "SSH",
+                icon: Icon::Remote,
+                status: self.status(&host.id),
+                selected: active && self.selected.as_ref() == Some(&host.id),
+            };
+            match ui
+                .push_id(("SSH", &host.id), |ui| card.show(ui, compact))
+                .inner
+            {
+                Some(Action::Select) => {
+                    self.selected = Some(host.id.clone());
+                    selected = true;
+                }
+                Some(Action::Disconnect) => {
+                    if let Some(view) = self.views.get_mut(&host.id) {
+                        view.disconnect();
+                    }
+                }
+                None => {}
+            }
+        }
+        selected
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         runtime: &Handle,
-        vault: &mut UnlockedVault,
-        fullscreen: bool,
-    ) {
-        let ctx = ui.ctx().clone();
-        if !fullscreen {
-            let frame = Frame::new()
-                .fill(ui.visuals().window_fill())
-                .inner_margin(egui::Margin::same(16));
-            Panel::left("список хостов")
-                .exact_size(246.0)
-                .resizable(false)
-                .frame(frame)
-                .show(ui, |ui| self.sidebar(ui));
-        }
-        egui::CentralPanel::default()
-            .frame(Frame::central_panel(ui.style()).inner_margin(egui::Margin::same(14)))
-            .show(ui, |ui| {
-                if fullscreen {
-                    ui.add_space(32.0);
-                }
-                self.central(ui, runtime, vault, &ctx);
-            });
-        self.dialogs(&ctx, runtime, vault);
-    }
-
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Хосты");
-        if ui
-            .add_enabled(self.pending.is_none(), egui::Button::new("Добавить хост"))
-            .clicked()
-        {
-            self.editor = Some(Edit::new(None, false));
-        }
-        ui.separator();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for host in &self.hosts {
-                let selected = self.selected.as_deref() == Some(&host.id);
-                let status = self.status(&host.id);
-                ui.horizontal(|ui| {
-                    ui.colored_label(sidebar::color(status), "●")
-                        .on_hover_text(status.label());
-                    if ui.selectable_label(selected, &host.label).clicked() {
-                        self.selected = Some(host.id.clone());
-                    }
-                });
-                if matches!(status, Status::Online(_))
-                    && let Some(sample) = self
-                        .views
-                        .get(&host.id)
-                        .and_then(|view| view.metrics.back())
-                {
-                    let cpu = sample
-                        .cpu
-                        .map_or("—".to_owned(), |cpu| format!("{cpu:.0}%"));
-                    ui.small(format!("ЦП {cpu}   ОЗУ {:.0}%", sample.memory));
-                }
-            }
-        });
-    }
-
-    fn central(
-        &mut self,
-        ui: &mut egui::Ui,
-        runtime: &Handle,
         vault: &UnlockedVault,
-        ctx: &egui::Context,
+        fullscreen: bool,
     ) {
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -367,82 +344,64 @@ impl Workspace {
                 ui.label("Сохранение хоста");
             });
         }
-        let tabs: Vec<_> = self
-            .hosts
-            .iter()
-            .filter(|host| self.views.contains_key(&host.id))
-            .collect();
-        if tabs.len() > 1 {
-            ui.horizontal_wrapped(|ui| {
-                for host in tabs {
-                    if ui
-                        .selectable_label(self.selected.as_deref() == Some(&host.id), &host.label)
-                        .clicked()
-                    {
-                        self.selected = Some(host.id.clone());
-                    }
-                }
-            });
-        }
         let Some(host) = self
             .hosts
             .iter()
             .find(|host| self.selected.as_deref() == Some(&host.id))
             .cloned()
         else {
-            ui.heading("Подключения SSH");
-            if ui.add(theme::primary("Добавить хост")).clicked() && self.pending.is_none()
-            {
-                self.editor = Some(Edit::new(None, false));
-            }
+            ui.label("Добавьте SSH-сервер или выберите устройство в боковой панели.");
             return;
         };
         let status = self.status(&host.id);
-        ui.heading(&host.label);
-        ui.horizontal(|ui| {
-            ui.colored_label(sidebar::color(status), "●");
-            ui.label(status.label());
-            if let Status::Online(ms) = status {
-                ui.small(format!("{ms} мс"));
-            }
-            ui.weak(format!("{}@{}", host.user, host.endpoint()));
-        });
-        ui.horizontal_wrapped(|ui| {
-            let connect = if status == Status::Offline {
-                "Подключить"
-            } else {
-                "Переподключить"
-            };
-            if ui.add(theme::primary(connect)).clicked() {
-                self.connect(&host, runtime, vault, ctx);
-            }
-            if ui
-                .add_enabled(status != Status::Offline, egui::Button::new("Отключить"))
-                .clicked()
-                && let Some(view) = self.views.get_mut(&host.id)
-            {
-                view.disconnect();
-            }
-            if ui
-                .add_enabled(self.pending.is_none(), egui::Button::new("Изменить"))
-                .clicked()
-            {
-                let key = matches!(vault.get(&host.secret_id), Some(Credentials::Key { .. }));
-                self.editor = Some(Edit::new(Some(host.clone()), key));
-            }
-            if ui
-                .add_enabled(self.pending.is_none(), egui::Button::new("Удалить"))
-                .clicked()
-            {
-                self.deleting = Some(host.clone());
-            }
-        });
-        if let Some(view) = self.views.get_mut(&host.id) {
-            ui.push_id(&host.id, |ui| view.show(ui));
+        let ctx = ui.ctx().clone();
+        if !fullscreen {
+            session_nav::toolbar(ui, |ui| {
+                if let Some(view) = self.views.get_mut(&host.id) {
+                    view.tabs(ui);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.menu_button("Действия", |ui| {
+                        ui.weak(format!("{}@{}", host.user, host.endpoint()));
+                        if status != Status::Offline && ui.button("Переподключить").clicked()
+                        {
+                            self.connect(&host, runtime, vault, &ctx);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(self.pending.is_none(), egui::Button::new("Изменить"))
+                            .clicked()
+                        {
+                            let key =
+                                matches!(vault.get(&host.secret_id), Some(Credentials::Key { .. }));
+                            self.editor = Some(Edit::new(Some(host.clone()), key));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(self.pending.is_none(), egui::Button::new("Удалить"))
+                            .clicked()
+                        {
+                            self.deleting = Some(host.clone());
+                            ui.close();
+                        }
+                    });
+                    if status == Status::Offline && ui.add(theme::primary("Подключить")).clicked()
+                    {
+                        self.connect(&host, runtime, vault, &ctx);
+                    }
+                });
+            });
         }
+        ui.push_id(&host.id, |ui| {
+            if let Some(view) = self.views.get_mut(&host.id) {
+                view.show(ui);
+            } else {
+                ui.label("Подключитесь по SSH, чтобы открыть терминал, файлы и мониторинг.");
+            }
+        });
     }
 
-    fn dialogs(&mut self, ctx: &egui::Context, runtime: &Handle, vault: &mut UnlockedVault) {
+    pub fn dialogs(&mut self, ctx: &egui::Context, runtime: &Handle, vault: &mut UnlockedVault) {
         if let Some(editor) = self.editor.as_mut() {
             let mut open = true;
             if let Some(save) = editor.show(ctx, &mut open) {
@@ -505,7 +464,7 @@ impl Workspace {
         runtime.spawn_blocking(move || {
             let result = save
                 .credential
-                .map(sidebar::CredentialInput::load)
+                .map(CredentialInput::load)
                 .transpose()
                 .map(|secret| (save.host, secret));
             let _ = sender.send(result);

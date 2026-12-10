@@ -1,12 +1,13 @@
 use std::{
+    collections::BTreeMap,
     net::{Ipv4Addr, SocketAddrV4},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
-use eframe::egui::{self, CentralPanel, Context as Gui, Ui};
+use eframe::egui::{self, Context as Gui, Ui};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::{runtime::Handle, sync::mpsc as async_channel, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -17,13 +18,16 @@ use crate::{
     network::{
         files::{Command, Event as FileEvent},
         p2p_agent::{self, Client, HostEvent, Listener, Target},
+        ssh_client::Status,
     },
 };
 
-use super::file_manager::Files;
+use super::{
+    file_manager::{Files, chrome::Icon},
+    session_nav::{self, Action, Card},
+};
 
 pub struct Panel {
-    pub mode: StartMode,
     paths: Paths,
     runtime: Handle,
     gui: Gui,
@@ -42,8 +46,8 @@ pub struct Panel {
     token: Zeroizing<String>,
     remember: bool,
     allow_remember: bool,
-    session: Option<Session>,
-    files: Option<OpenFiles>,
+    peers: BTreeMap<String, PeerView>,
+    selected: Option<String>,
     host_error: Option<String>,
     client_error: Option<String>,
     folder_draft: Option<String>,
@@ -67,6 +71,7 @@ enum ClientEvent {
         name: String,
         id: Option<String>,
         commands: async_channel::Sender<Command>,
+        link: quinn::Connection,
         #[cfg(all(windows, feature = "remote-screen"))]
         desktop: Option<quinn::Connection>,
     },
@@ -75,20 +80,95 @@ enum ClientEvent {
 }
 
 struct OpenFiles {
-    name: String,
-    id: Option<String>,
     browser: Files,
     commands: async_channel::Sender<Command>,
+    link: quinn::Connection,
     #[cfg(all(windows, feature = "remote-screen"))]
     desktop: Option<super::remote_screen::Screen>,
     #[cfg(all(windows, feature = "remote-screen"))]
     desktop_tab: bool,
 }
 
+#[derive(Default)]
+struct PeerView {
+    name: String,
+    remembered: bool,
+    session: Option<Session>,
+    files: Option<OpenFiles>,
+    error: Option<String>,
+}
+
+impl PeerView {
+    fn status(&self) -> Status {
+        match (&self.session, &self.files) {
+            (Some(_), Some(files)) => Status::Online(files.link.rtt().as_millis() as u64),
+            (Some(_), None) => Status::Connecting,
+            _ => Status::Offline,
+        }
+    }
+
+    fn disconnect(&mut self) {
+        self.session = None;
+        if let Some(files) = &mut self.files {
+            files.browser.interrupted();
+            #[cfg(all(windows, feature = "remote-screen"))]
+            if let Some(desktop) = &mut files.desktop {
+                desktop.stop();
+            }
+        }
+    }
+
+    fn update(&mut self, local: &Path) -> Option<String> {
+        let mut remembered = None;
+        let mut closed = false;
+        if let Some(session) = &self.session {
+            for event in session.results.try_iter() {
+                match event {
+                    ClientEvent::Connected {
+                        name,
+                        id,
+                        commands,
+                        link,
+                        #[cfg(all(windows, feature = "remote-screen"))]
+                        desktop,
+                    } => {
+                        self.name = name;
+                        self.remembered = id.is_some();
+                        remembered = id;
+                        self.files = Some(OpenFiles {
+                            browser: Files::new(local.to_owned()),
+                            commands,
+                            link,
+                            #[cfg(all(windows, feature = "remote-screen"))]
+                            desktop: desktop.map(|_| super::remote_screen::Screen::default()),
+                            #[cfg(all(windows, feature = "remote-screen"))]
+                            desktop_tab: false,
+                        });
+                    }
+                    ClientEvent::Files(event) => {
+                        if let Some(files) = &mut self.files {
+                            files.browser.receive(event);
+                        }
+                    }
+                    ClientEvent::Closed(error) => {
+                        self.error = error;
+                        closed = true;
+                    }
+                }
+            }
+            if closed {
+                self.disconnect();
+            } else if let Some(files) = &mut self.files {
+                files.browser.update(&files.commands);
+            }
+        }
+        remembered
+    }
+}
+
 impl Panel {
     pub fn new(paths: Paths, runtime: Handle, gui: Gui, settings: Settings) -> Self {
         Self {
-            mode: settings.device_mode,
             paths,
             runtime,
             gui,
@@ -109,8 +189,8 @@ impl Panel {
             token: Zeroizing::default(),
             remember: true,
             allow_remember: true,
-            session: None,
-            files: None,
+            peers: BTreeMap::new(),
+            selected: None,
             host_error: None,
             client_error: None,
             folder_draft: None,
@@ -118,29 +198,48 @@ impl Panel {
         }
     }
 
-    pub fn nav(&mut self, ui: &mut Ui) {
-        mode_buttons(ui, &mut self.mode);
+    pub fn has_selection(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    pub fn release_input(&mut self) {
         #[cfg(all(windows, feature = "remote-screen"))]
+        if let Some(desktop) = self.selected_desktop() {
+            desktop.release_input();
+        }
+    }
+
+    pub fn hide_screen(&mut self) {
+        #[cfg(all(windows, feature = "remote-screen"))]
+        if let Some(desktop) = self.selected_desktop() {
+            desktop.hide();
+        }
+    }
+
+    #[cfg(all(windows, feature = "remote-screen"))]
+    pub fn has_incoming_desktop(&self) -> bool {
+        self.host_desktop.is_some()
+    }
+
+    #[cfg(all(windows, feature = "remote-screen"))]
+    pub fn incoming_controls(&self, ui: &mut Ui, compact: bool) {
+        let Some(control) = self.host_desktop else {
+            return;
+        };
+        let status = if control {
+            "Рабочий стол открыт · управление разрешено"
+        } else {
+            "Рабочий стол открыт · просмотр"
+        };
+        if !compact {
+            ui.small(status);
+        }
+        if session_nav::icon_button(ui, Icon::Close, "Остановить входящий просмотр", true)
+            .on_hover_text(status)
+            .clicked()
+            && let Some(listener) = &self.listener
         {
-            if self.mode != StartMode::Connect
-                && let Some(desktop) = self.files.as_mut().and_then(|files| files.desktop.as_mut())
-            {
-                desktop.stop();
-            }
-            if let Some(control) = self.host_desktop {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(if control {
-                        "Рабочий стол открыт · управление разрешено"
-                    } else {
-                        "Рабочий стол открыт · просмотр"
-                    });
-                    if ui.button("Остановить сеанс рабочего стола").clicked()
-                        && let Some(listener) = &self.listener
-                    {
-                        listener.stop_desktop(None);
-                    }
-                });
-            }
+            listener.stop_desktop(None);
         }
     }
 
@@ -174,7 +273,7 @@ impl Panel {
     }
 
     pub fn should_minimize(&self) -> bool {
-        self.mode == StartMode::Ssh
+        self.settings.device_mode == StartMode::Ssh && !self.has_selection()
     }
 
     pub fn update(&mut self) {
@@ -226,64 +325,34 @@ impl Panel {
                 }
             }
         }
-        if let Some(session) = &self.session {
-            let mut closed = false;
-            for event in session.results.try_iter() {
-                match event {
-                    ClientEvent::Connected {
-                        name,
-                        id,
-                        commands,
-                        #[cfg(all(windows, feature = "remote-screen"))]
-                        desktop,
-                    } => {
-                        let local = self
-                            .paths
-                            .executable
-                            .parent()
-                            .map_or_else(|| self.paths.cache.clone(), std::path::Path::to_path_buf);
-                        self.files = Some(OpenFiles {
-                            name,
-                            id,
-                            browser: Files::new(local),
-                            commands,
-                            #[cfg(all(windows, feature = "remote-screen"))]
-                            desktop: desktop.map(super::remote_screen::Screen::new),
-                            #[cfg(all(windows, feature = "remote-screen"))]
-                            desktop_tab: false,
-                        });
-                    }
-                    ClientEvent::Files(event) => {
-                        if let Some(files) = &mut self.files {
-                            files.browser.receive(event);
-                        }
-                    }
-                    ClientEvent::Closed(error) => {
-                        self.client_error = error;
-                        closed = true;
-                    }
-                }
-            }
-            if closed {
-                self.session = None;
-                if let Some(files) = &mut self.files {
-                    files.browser.interrupted();
-                    #[cfg(all(windows, feature = "remote-screen"))]
-                    if let Some(desktop) = &mut files.desktop {
-                        desktop.stop();
-                    }
-                }
-            }
-        }
-        if self.session.is_some()
-            && let Some(files) = &mut self.files
+        if let Some(invitation) = self.invitation.as_ref()
+            && invitation.1 <= Instant::now()
         {
-            files.browser.update(&files.commands);
-            #[cfg(all(windows, feature = "remote-screen"))]
-            if let Some(desktop) = &mut files.desktop {
-                desktop.update(&self.gui);
+            self.invitation = None;
+            if let Some(listener) = &self.listener {
+                listener.cancel_invitation();
+            }
+            self.host_error = Some("Срок действия токена истёк. Создайте новый токен.".to_owned());
+        }
+
+        let local = self.paths.executable.parent().unwrap_or(&self.paths.cache);
+        let mut renamed = Vec::new();
+        for (key, peer) in &mut self.peers {
+            if let Some(id) = peer.update(local).filter(|id| id != key) {
+                renamed.push((key.clone(), id));
             }
         }
+        for (key, id) in renamed {
+            if let Some(peer) = self.peers.remove(&key) {
+                self.peers.insert(id.clone(), peer);
+                if self.selected.as_ref() == Some(&key) {
+                    self.selected = Some(id);
+                }
+            }
+        }
+        self.peers.retain(|id, peer| {
+            peer.remembered || peer.session.is_some() || self.selected.as_ref() == Some(id)
+        });
     }
 
     fn layout(&self) -> Result<PathBuf> {
@@ -365,9 +434,11 @@ impl Panel {
     pub fn shutdown(&mut self) -> Vec<JoinHandle<()>> {
         self.stop_listener();
         let mut tasks: Vec<_> = self.stopping.take().into_iter().collect();
-        if let Some(mut session) = self.session.take() {
-            session.stop.cancel();
-            tasks.extend(session.task.take());
+        for view in self.peers.values_mut() {
+            if let Some(mut session) = view.session.take() {
+                session.stop.cancel();
+                tasks.extend(session.task.take());
+            }
         }
         tasks
     }
@@ -411,12 +482,36 @@ impl Panel {
         }
     }
 
+    fn select(&mut self, id: &str) {
+        if self.selected.as_deref() != Some(id) {
+            self.hide_screen();
+            self.selected = Some(id.to_owned());
+        }
+    }
+
     fn connect(&mut self, target: Target, automatic: bool) {
         let Some(vault) = self.vault.clone() else {
             return;
         };
-        self.session = None;
-        self.files = None;
+        let (id, name) = match &target {
+            Target::Saved { id, peer } => (id.clone(), peer.name.clone()),
+            Target::Code { .. } => match crate::config::hosts::new_id() {
+                Ok(id) => (id, "Новое подключение".to_owned()),
+                Err(error) => {
+                    self.client_error = Some(error.to_string());
+                    return;
+                }
+            },
+        };
+        self.select(&id);
+        let view = self.peers.entry(id).or_default();
+        if view.session.is_some() {
+            return;
+        }
+        view.name = name;
+        view.remembered = matches!(target, Target::Saved { .. });
+        view.files = None;
+        view.error = None;
         self.client_error = None;
         let stop = CancellationToken::new();
         let cancel = stop.clone();
@@ -444,7 +539,7 @@ impl Panel {
                 Ok(client) => {
                     let (commands, mut receiver) = async_channel::channel(32);
                     send(ClientEvent::Connected {
-                        name: client.name.clone(), id: client.id.clone(), commands,
+                        name: client.name.clone(), id: client.id.clone(), commands, link: client.link.clone(),
                         #[cfg(all(windows, feature = "remote-screen"))]
                         desktop: client.desktop_link(),
                     });
@@ -455,28 +550,219 @@ impl Panel {
                 Err(error) => send(ClientEvent::Closed(Some(error.to_string()))),
             }
         });
-        self.session = Some(Session {
+        view.session = Some(Session {
             stop,
             task: Some(task),
             results,
         });
     }
 
-    pub fn show(&mut self, ui: &mut Ui, fullscreen: bool) -> bool {
-        CentralPanel::default()
-            .show(ui, |ui| match self.mode {
-                StartMode::Receive => {
-                    self.receive_screen(ui);
-                    false
-                }
-                StartMode::Connect => self.connect_screen(ui, fullscreen),
-                StartMode::Ssh => false,
+    fn saved_peers(&self) -> BTreeMap<String, (String, SocketAddrV4)> {
+        self.vault
+            .as_ref()
+            .and_then(|vault| vault.lock().ok())
+            .map(|vault| {
+                vault
+                    .devices()
+                    .peers
+                    .iter()
+                    .map(|(id, peer)| (id.clone(), (peer.name.clone(), peer.address)))
+                    .collect()
             })
-            .inner
+            .unwrap_or_default()
     }
 
-    fn receive_screen(&mut self, ui: &mut Ui) {
-        ui.heading("Приём подключения");
+    pub fn cards(&mut self, ui: &mut Ui, compact: bool, active: bool) -> bool {
+        let saved = self.saved_peers();
+        let names: BTreeMap<_, _> = saved
+            .iter()
+            .map(|(id, (name, _))| (id.as_str(), name.as_str()))
+            .chain(self.peers.iter().filter_map(|(id, peer)| {
+                (!saved.contains_key(id)
+                    && (peer.session.is_some() || self.selected.as_ref() == Some(id)))
+                .then_some((id.as_str(), peer.name.as_str()))
+            }))
+            .collect();
+        if self
+            .peers
+            .values()
+            .any(|peer| matches!(peer.status(), Status::Online(_)))
+        {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        let mut clicked = None;
+        for (id, name) in names {
+            let status = self.peers.get(id).map_or(Status::Offline, PeerView::status);
+            let card = Card {
+                title: name,
+                protocol: "P2P",
+                icon: Icon::Local,
+                status,
+                selected: active && self.selected.as_deref() == Some(id),
+            };
+            if let Some(action) = ui.push_id(("P2P", id), |ui| card.show(ui, compact)).inner {
+                clicked = Some((id.to_owned(), action));
+            }
+        }
+        match clicked {
+            Some((id, Action::Select)) => {
+                self.select(&id);
+                self.connect_saved(&id, false);
+                true
+            }
+            Some((id, Action::Disconnect)) => {
+                if let Some(peer) = self.peers.get_mut(&id) {
+                    peer.disconnect();
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(all(windows, feature = "remote-screen"))]
+    fn selected_desktop(&mut self) -> Option<&mut super::remote_screen::Screen> {
+        let files = self
+            .peers
+            .get_mut(self.selected.as_ref()?)?
+            .files
+            .as_mut()?;
+        files.desktop.as_mut()
+    }
+
+    #[cfg(all(windows, feature = "remote-screen"))]
+    pub fn fullscreen_controls(&mut self, ui: &mut Ui) {
+        if let Some(peer) = self.selected.as_ref().and_then(|id| self.peers.get_mut(id))
+            && let Some(files) = &mut peer.files
+            && files.desktop_tab
+            && let Some(desktop) = &mut files.desktop
+        {
+            desktop.select_monitor(ui, false);
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, fullscreen: bool, input_blocked: bool) -> bool {
+        if input_blocked {
+            self.release_input();
+        }
+        let Some(id) = self.selected.clone() else {
+            ui.label("Выберите сохранённый компьютер или введите токен.");
+            return false;
+        };
+        let Some(peer) = self.peers.get_mut(&id) else {
+            ui.label("Выберите компьютер в боковой панели.");
+            return false;
+        };
+        if let Some(error) = &peer.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        match peer.status() {
+            Status::Offline => {
+                if ui.button("Подключиться").clicked() {
+                    self.connect_saved(&id, false);
+                }
+                return false;
+            }
+            Status::Connecting => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Подключаюсь…");
+                    if ui.button("Отменить").clicked() {
+                        peer.disconnect();
+                    }
+                });
+                return false;
+            }
+            Status::Online(_) => {}
+        }
+        let Some(files) = &mut peer.files else {
+            return false;
+        };
+        #[cfg(all(windows, feature = "remote-screen"))]
+        let mut toggle_fullscreen = false;
+        #[cfg(all(windows, feature = "remote-screen"))]
+        let mut disconnect = false;
+        #[cfg(not(all(windows, feature = "remote-screen")))]
+        let toggle_fullscreen = false;
+        if !fullscreen {
+            session_nav::toolbar(ui, |ui| {
+                #[cfg(all(windows, feature = "remote-screen"))]
+                if let Some(desktop) = &mut files.desktop {
+                    if ui
+                        .selectable_value(&mut files.desktop_tab, true, "Экран")
+                        .changed()
+                    {
+                        desktop.start(&files.link, &self.runtime, ui.ctx());
+                    }
+                    if ui
+                        .selectable_value(&mut files.desktop_tab, false, "Файлы")
+                        .changed()
+                    {
+                        desktop.hide();
+                    }
+                    if files.desktop_tab {
+                        desktop.update(ui.ctx());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let compact = ui.available_width() < 420.0;
+                            let close = session_nav::icon_button(
+                                ui,
+                                Icon::Close,
+                                "Отключиться · правый щелчок для остановки просмотра",
+                                true,
+                            );
+                            disconnect = close.clicked();
+                            close.context_menu(|ui| {
+                                if ui.button("Остановить просмотр").clicked() {
+                                    desktop.stop();
+                                    ui.close();
+                                }
+                            });
+                            toggle_fullscreen = session_nav::icon_button(
+                                ui,
+                                Icon::Fullscreen,
+                                "Полный экран (F11)",
+                                false,
+                            )
+                            .clicked();
+                            desktop.controls(ui, compact);
+                            desktop.select_monitor(ui, compact);
+                        });
+                    }
+                    return;
+                }
+                ui.label("Файлы");
+            });
+        }
+        #[cfg(all(windows, feature = "remote-screen"))]
+        if disconnect {
+            peer.disconnect();
+            return false;
+        }
+        #[cfg(all(windows, feature = "remote-screen"))]
+        if files.desktop_tab
+            && let Some(desktop) = &mut files.desktop
+        {
+            if fullscreen {
+                desktop.update(ui.ctx());
+            }
+            desktop.show(ui, &files.link, &self.runtime, input_blocked);
+            return toggle_fullscreen;
+        }
+        files.browser.show(ui, &files.commands);
+        toggle_fullscreen
+    }
+
+    pub fn prepare_token(&mut self) {
+        if self
+            .invitation
+            .as_ref()
+            .is_none_or(|(_, expires)| *expires <= Instant::now())
+        {
+            self.start_listener(true);
+        }
+    }
+
+    pub fn own_token(&mut self, ui: &mut Ui) {
         if let Some(name) = &self.host_name {
             ui.label(format!("Подключён компьютер {name}"));
         } else if self.listener.is_some() && self.invitation.is_none() {
@@ -487,17 +773,6 @@ impl Panel {
             ui.monospace(path.display().to_string());
         }
         ui.add_space(6.0);
-        if self
-            .invitation
-            .as_ref()
-            .is_some_and(|(_, expires)| *expires <= Instant::now())
-        {
-            self.invitation = None;
-            if let Some(listener) = &self.listener {
-                listener.cancel_invitation();
-            }
-            self.host_error = Some("Срок действия токена истёк. Создайте новый токен.".to_owned());
-        }
         if let Some((token, expires)) = &self.invitation {
             let remaining = expires.saturating_duration_since(Instant::now()).as_secs();
             ui.label(format!(
@@ -505,6 +780,7 @@ impl Panel {
                 remaining / 60,
                 remaining % 60
             ));
+            ui.add(egui::Label::new(egui::RichText::new(token.expose_secret()).monospace()).wrap());
             if ui.button("Скопировать токен").clicked() {
                 ui.ctx().copy_text(token.expose_secret().to_owned());
             }
@@ -545,64 +821,7 @@ impl Panel {
         }
     }
 
-    fn connect_screen(&mut self, ui: &mut Ui, _fullscreen: bool) -> bool {
-        ui.heading("Подключение к другому компьютеру");
-        if let Some(files) = &mut self.files
-            && self.session.is_some()
-        {
-            let mut disconnect = false;
-            ui.horizontal(|ui| {
-                ui.label(format!(
-                    "Подключено к {}{}",
-                    files.name,
-                    if files.id.is_some() {
-                        " · Запомнен"
-                    } else {
-                        ""
-                    }
-                ));
-                disconnect = ui.button("Отключиться").clicked();
-            });
-            if disconnect {
-                self.session = None;
-                self.files = None;
-            } else {
-                ui.add_space(6.0);
-                #[cfg(all(windows, feature = "remote-screen"))]
-                if let Some(desktop) = &mut files.desktop {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_value(&mut files.desktop_tab, false, "Файлы")
-                            .changed()
-                        {
-                            desktop.stop();
-                        }
-                        if ui
-                            .selectable_value(&mut files.desktop_tab, true, "Рабочий стол")
-                            .changed()
-                        {
-                            desktop.start(&self.runtime, ui.ctx());
-                        }
-                    });
-                    ui.add_space(4.0);
-                    if files.desktop_tab {
-                        return desktop.show(ui, &self.runtime, _fullscreen);
-                    }
-                }
-                files.browser.show(ui, &files.commands);
-            }
-            return false;
-        }
-        if self.session.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Подключаюсь…");
-                if ui.button("Отменить").clicked() {
-                    self.session = None;
-                }
-            });
-            return false;
-        }
+    pub fn connect_token(&mut self, ui: &mut Ui) -> bool {
         let enter = ui.add(
             egui::TextEdit::singleline(&mut *self.token)
                 .password(true)
@@ -625,28 +844,16 @@ impl Panel {
                 },
                 false,
             );
+            return self.client_error.is_none();
         }
         if let Some(error) = &self.client_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        self.saved_devices(ui);
         false
     }
 
     fn saved_devices(&mut self, ui: &mut Ui) {
-        let peers = self
-            .vault
-            .as_ref()
-            .and_then(|vault| vault.lock().ok())
-            .map(|vault| {
-                vault
-                    .devices()
-                    .peers
-                    .iter()
-                    .map(|(id, peer)| (id.clone(), peer.name.clone(), peer.address))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let peers = self.saved_peers();
         if peers.is_empty() {
             return;
         }
@@ -655,11 +862,9 @@ impl Panel {
         egui::ScrollArea::vertical()
             .max_height(230.0)
             .show(ui, |ui| {
-                for (id, name, address) in peers {
+                for (id, (name, address)) in peers {
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button(name).on_hover_text(address.to_string()).clicked() {
-                            self.connect_saved(&id, false);
-                        }
+                        ui.label(name).on_hover_text(address.to_string());
                         if ui.button("Изменить адрес").clicked() {
                             self.endpoint_edit = Some((id.clone(), address.to_string()));
                         }
@@ -670,6 +875,12 @@ impl Panel {
                                     devices.last_peer = None;
                                 }
                             });
+                            if result.is_ok() {
+                                self.peers.remove(&id);
+                                if self.selected.as_ref() == Some(&id) {
+                                    self.selected = None;
+                                }
+                            }
                             self.client_error = result.err().map(|error| error.to_string());
                         }
                     });
@@ -827,6 +1038,10 @@ impl Panel {
                 }
             });
         }
+        self.saved_devices(ui);
+        if let Some(error) = &self.client_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
     }
 
     fn edit_devices(&self, edit: impl FnOnce(&mut crate::config::devices::Devices)) -> Result<()> {
@@ -839,10 +1054,98 @@ impl Panel {
     }
 }
 
-pub fn mode_buttons(ui: &mut Ui, mode: &mut StartMode) {
+fn mode_buttons(ui: &mut Ui, mode: &mut StartMode) {
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(mode, StartMode::Ssh, "SSH");
         ui.selectable_value(mode, StartMode::Receive, "Создать токен");
         ui.selectable_value(mode, StartMode::Connect, "Ввести токен");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::vault::UnlockedVault;
+    use std::sync::{Arc, Mutex};
+    use tokio::time::{sleep, timeout};
+
+    #[tokio::test]
+    async fn switching_saved_peers_preserves_both_connections() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let password = SecretString::from("пароль локальной проверки");
+        let vault = |name: &str| -> Result<Vault> {
+            Ok(Arc::new(Mutex::new(UnlockedVault::create(
+                &root.join(name),
+                &password,
+            )?)))
+        };
+        let first = Listener::start(vault("first.enc")?, root.join("first"), 0, |_| {}).await?;
+        let second = Listener::start(vault("second.enc")?, root.join("second"), 0, |_| {}).await?;
+        let mut panel = Panel::new(
+            Paths {
+                executable: root.join("remote-nexus.exe"),
+                config: root.to_owned(),
+                logs: root.join("logs"),
+                cache: root.join("cache"),
+            },
+            Handle::current(),
+            Gui::default(),
+            Settings::default(),
+        );
+        panel.unlock(vault("client.enc")?);
+
+        for (count, listener) in [(1, &first), (2, &second)] {
+            let text = listener.invite(Ipv4Addr::LOCALHOST, true)?;
+            panel.connect(
+                Target::Code {
+                    text,
+                    remember: true,
+                },
+                false,
+            );
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    panel.update();
+                    if panel
+                        .peers
+                        .values()
+                        .filter(|view| matches!(view.status(), Status::Online(_)))
+                        .count()
+                        == count
+                    {
+                        break;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await?;
+        }
+
+        let ids: Vec<_> = panel.saved_peers().into_keys().collect();
+        assert_eq!(ids.len(), 2);
+        let a = &ids[0];
+        let b = &ids[1];
+        let link_id = panel.peers[a].files.as_ref().unwrap().link.stable_id();
+        panel.connect_saved(a, false);
+        panel.connect_saved(b, false);
+        assert_eq!(
+            panel.peers[a].files.as_ref().unwrap().link.stable_id(),
+            link_id
+        );
+        panel.peers.get_mut(b).unwrap().disconnect();
+        assert!(
+            panel.peers[a]
+                .files
+                .as_ref()
+                .unwrap()
+                .link
+                .close_reason()
+                .is_none()
+        );
+        for task in panel.shutdown() {
+            timeout(Duration::from_secs(3), task).await??;
+        }
+        Ok(())
+    }
 }

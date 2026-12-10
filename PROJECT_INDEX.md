@@ -11,10 +11,10 @@
 | [DECISIONS.md](DECISIONS.md) | Выбор технологий и устройство приложения |
 | [Cargo.toml](Cargo.toml), [Cargo.lock](Cargo.lock), [.cargo/config.toml](.cargo/config.toml), [build.rs](build.rs) | Зависимости, параметры сборки и ревизия Git |
 | [src/main.rs](src/main.rs) | Запуск, каталоги, Tokio и завершение работы |
-| [src/app.rs](src/app.rs) | Окно, настройки, фоновые результаты и навигация |
+| [src/app.rs](src/app.rs), [shell.rs](src/app/shell.rs), [session_nav.rs](src/ui/session_nav.rs) | Окно, фоновый обмен, сайдбар, модальные окна и панель активной сессии |
 | [src/config/mod.rs](src/config/mod.rs), [vault.rs](src/config/vault.rs), [hosts.rs](src/config/hosts.rs) | Портативные пути, настройки, шифрование и доверенные ключи |
 | [src/config/autostart.rs](src/config/autostart.rs) | Автозапуск Windows и Linux |
-| [src/config/devices.rs](src/config/devices.rs), [ui/devices.rs](src/ui/devices.rs) | Доверенные устройства, режимы токена и параметры повторного подключения |
+| [src/config/devices.rs](src/config/devices.rs), [ui/devices.rs](src/ui/devices.rs) | Доверенные устройства, фоновые P2P-сессии, режимы токена и повторное подключение |
 | [src/logging.rs](src/logging.rs) | Журнал и суточная ротация |
 | [login.rs](src/ui/login.rs), [sidebar.rs](src/ui/sidebar.rs), [workspace.rs](src/ui/workspace.rs), [theme.rs](src/ui/theme.rs) | Экран входа, настройки хоста, вкладки сессий и оформление |
 | [ssh_client.rs](src/network/ssh_client.rs), [files.rs](src/network/files.rs), [monitor.rs](src/network/monitor.rs) | Аутентификация, PTY, SFTP и опрос хостов |

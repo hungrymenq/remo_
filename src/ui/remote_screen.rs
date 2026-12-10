@@ -1,19 +1,20 @@
 use std::collections::HashSet;
 
 use eframe::egui::{
-    self, Color32, Event, EventFilter, Key, Modifiers, PointerButton, Rect, Sense, TextureHandle,
-    Ui, pos2,
+    self, Color32, Event, EventFilter, FontId, Key, Modifiers, PointerButton, Rect, Sense,
+    TextureHandle, Ui, pos2, vec2,
 };
 use quinn::Connection;
 use tokio::runtime::Handle;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
-use crate::network::p2p_agent::desktop::{Button, Command, Display, Notice, Viewer};
+use crate::network::p2p_agent::desktop::{Button, Command, Display, Notice, Picture, Viewer};
 
+#[derive(Default)]
 pub struct Screen {
-    link: Connection,
     viewer: Option<Viewer>,
     texture: Option<TextureHandle>,
+    live: bool,
     displays: Vec<Display>,
     monitor: u16,
     may_control: bool,
@@ -22,22 +23,9 @@ pub struct Screen {
 }
 
 impl Screen {
-    pub fn new(link: Connection) -> Self {
-        Self {
-            link,
-            viewer: None,
-            texture: None,
-            displays: Vec::new(),
-            monitor: 0,
-            may_control: false,
-            input: Controls::default(),
-            state: String::new(),
-        }
-    }
-
-    pub fn start(&mut self, runtime: &Handle, ctx: &egui::Context) {
+    pub fn start(&mut self, link: &Connection, runtime: &Handle, ctx: &egui::Context) {
         if self.viewer.is_none() {
-            self.viewer = Some(Viewer::start(self.link.clone(), runtime, ctx.clone()));
+            self.viewer = Some(Viewer::start(link.clone(), runtime, ctx.clone()));
             self.state = "Открываю рабочий стол…".to_owned();
         }
     }
@@ -45,6 +33,7 @@ impl Screen {
     pub fn stop(&mut self) {
         self.viewer = None;
         self.texture = None;
+        self.live = false;
         self.displays.clear();
         self.monitor = 0;
         self.input = Controls::default();
@@ -53,6 +42,7 @@ impl Screen {
 
     pub fn update(&mut self, ctx: &egui::Context) {
         let Some(viewer) = &self.viewer else { return };
+        viewer.set_visible(true);
         let mut done = false;
         for notice in viewer.notices.try_iter() {
             match notice {
@@ -61,11 +51,7 @@ impl Screen {
                     self.may_control = control;
                     self.state = "Ожидаю изображение…".to_owned();
                 }
-                Notice::Status(text) => {
-                    self.state = text;
-                    self.texture = None;
-                    self.input.release(viewer);
-                }
+                Notice::Status(_) => {}
                 Notice::End(text) => {
                     self.state = text;
                     done = true;
@@ -76,87 +62,134 @@ impl Screen {
             self.stop();
             return;
         }
-        if let Ok(mut latest) = viewer.frame.lock()
-            && let Some(update) = latest.take().filter(|frame| frame.display == self.monitor)
-        {
-            if let Some(texture) = &mut self.texture {
-                texture.set(update.image, egui::TextureOptions::LINEAR);
-            } else {
-                self.texture = Some(ctx.load_texture(
-                    "Экран второго компьютера",
-                    update.image,
-                    egui::TextureOptions::LINEAR,
-                ));
+        let picture = viewer.take_picture();
+        self.present(ctx, picture);
+    }
+
+    fn present(&mut self, ctx: &egui::Context, picture: Option<Picture>) {
+        match picture {
+            Some(Picture::Frame(frame)) if frame.display == self.monitor => {
+                if let Some(texture) = &mut self.texture {
+                    texture.set(frame.image, egui::TextureOptions::LINEAR);
+                } else {
+                    self.texture = Some(ctx.load_texture(
+                        "Экран второго компьютера",
+                        frame.image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+                self.live = true;
+                self.state.clear();
             }
-            self.state.clear();
+            Some(Picture::Paused(text)) => {
+                self.live = false;
+                self.state = text;
+                self.release_input();
+            }
+            _ => {}
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, runtime: &Handle, fullscreen: bool) -> bool {
+    pub fn release_input(&mut self) {
+        if let Some(viewer) = &self.viewer {
+            self.input.release(viewer);
+        }
+    }
+
+    pub fn hide(&mut self) {
+        if let Some(viewer) = &self.viewer {
+            self.input.release(viewer);
+            viewer.set_visible(false);
+        }
+    }
+
+    pub fn select_monitor(&mut self, ui: &mut Ui, compact: bool) {
+        let Some(viewer) = &self.viewer else { return };
+        if self.displays.is_empty() {
+            return;
+        }
+        let previous = self.monitor;
+        egui::ComboBox::from_id_salt("удалённый монитор")
+            .width(if compact { 84.0 } else { 110.0 })
+            .selected_text(format!("Монитор {}", self.monitor + 1))
+            .show_ui(ui, |ui| {
+                for (index, display) in self.displays.iter().enumerate() {
+                    let label = format!(
+                        "Монитор {} · {}×{}",
+                        index + 1,
+                        display.width,
+                        display.height
+                    );
+                    ui.selectable_value(&mut self.monitor, index as u16, label)
+                        .on_hover_text(&display.name);
+                }
+            });
+        if previous != self.monitor {
+            self.input.release(viewer);
+            self.live = false;
+            self.state = "Переключаю монитор…".to_owned();
+            if !viewer.send(Command::Select(self.monitor)) {
+                self.disconnected();
+            }
+        }
+    }
+
+    pub fn controls(&mut self, ui: &mut Ui, compact: bool) {
+        let Some(viewer) = &self.viewer else { return };
+        if ui
+            .add_enabled(
+                self.input.enabled,
+                egui::Checkbox::new(
+                    &mut self.input.physical,
+                    if compact {
+                        "Физ."
+                    } else {
+                        "Физ. клавиши"
+                    },
+                ),
+            )
+            .on_hover_text("Физические клавиши используют раскладку второго компьютера")
+            .changed()
+        {
+            self.input.release(viewer);
+        }
+        if ui
+            .add_enabled(
+                self.may_control && self.live,
+                egui::Checkbox::new(
+                    &mut self.input.enabled,
+                    if compact {
+                        "Ввод"
+                    } else {
+                        "Управление"
+                    },
+                ),
+            )
+            .on_hover_text("Передавать мышь и клавиатуру")
+            .changed()
+        {
+            self.input.release(viewer);
+            if !viewer.send(Command::Control(self.input.enabled)) {
+                self.disconnected();
+            }
+        }
+    }
+
+    fn disconnected(&mut self) {
+        self.state = "Рабочий стол отключён".to_owned();
+        self.stop();
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, link: &Connection, runtime: &Handle, input_blocked: bool) {
         let Some(viewer) = &self.viewer else {
             if !self.state.is_empty() {
                 ui.label(&self.state);
             }
             if ui.button("Начать просмотр").clicked() {
-                self.start(runtime, ui.ctx());
+                self.start(link, runtime, ui.ctx());
             }
-            return false;
+            return;
         };
-        let mut toggle_fullscreen = false;
-        let mut stop = false;
-        let mut healthy = true;
-        ui.horizontal_wrapped(|ui| {
-            let current = self.displays.get(self.monitor as usize);
-            if let Some(current) = current {
-                egui::ComboBox::from_id_salt("удалённый монитор")
-                    .selected_text(&current.name)
-                    .show_ui(ui, |ui| {
-                        for (index, display) in self.displays.iter().enumerate() {
-                            if ui
-                                .selectable_value(&mut self.monitor, index as u16, &display.name)
-                                .changed()
-                            {
-                                self.input.release(viewer);
-                                self.texture = None;
-                                self.state = "Переключаю монитор…".to_owned();
-                                healthy &= viewer.send(Command::Select(self.monitor));
-                            }
-                        }
-                    });
-            }
-            let can_control = self.may_control && self.texture.is_some();
-            if ui
-                .add_enabled(
-                    can_control,
-                    egui::Checkbox::new(&mut self.input.enabled, "Управлять"),
-                )
-                .changed()
-            {
-                self.input.release(viewer);
-                healthy &= viewer.send(Command::Control(self.input.enabled));
-            }
-            if self.input.enabled
-                && ui
-                    .checkbox(&mut self.input.physical, "Физические клавиши")
-                    .changed()
-            {
-                self.input.release(viewer);
-            }
-            toggle_fullscreen = ui
-                .button(if fullscreen {
-                    "Выйти из полного экрана"
-                } else {
-                    "Во весь экран"
-                })
-                .clicked();
-            stop = ui.button("Остановить просмотр").clicked();
-        });
-        if stop || !healthy {
-            self.state = "Просмотр остановлен".to_owned();
-            self.stop();
-            return toggle_fullscreen;
-        }
-
         if let Some(texture) = &self.texture {
             let available = ui.available_size().max(egui::vec2(1.0, 1.0));
             let region = ui.allocate_space(available).1;
@@ -176,17 +209,29 @@ impl Screen {
                 ui.scope_id().with("ввод в удалённое окно"),
                 Sense::click_and_drag(),
             );
-            if self.input.enabled {
-                healthy = self.input.process(ui, viewer, rect, hit, self.monitor);
+            if !self.live {
+                let painter = ui.painter_at(region);
+                let note = painter.layout_no_wrap(
+                    self.state.clone(),
+                    FontId::proportional(13.0),
+                    Color32::WHITE,
+                );
+                let position = region.min + vec2(12.0, 10.0);
+                painter.rect_filled(
+                    Rect::from_min_size(position, note.size()).expand(5.0),
+                    5.0,
+                    Color32::from_black_alpha(190),
+                );
+                painter.galley(position, note, Color32::WHITE);
+            } else if !input_blocked
+                && self.input.enabled
+                && !self.input.process(ui, viewer, rect, hit, self.monitor)
+            {
+                self.disconnected();
             }
         } else {
             ui.label(&self.state);
         }
-        if !healthy {
-            self.state = "Рабочий стол отключён".to_owned();
-            self.stop();
-        }
-        toggle_fullscreen
     }
 }
 
@@ -506,4 +551,38 @@ fn virtual_key(key: Key) -> Option<(u16, bool)> {
             | PageDown
     );
     Some((code, extended))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::p2p_agent::desktop::Frame;
+
+    #[test]
+    fn retains_last_texture_during_pause_and_monitor_switch() {
+        let ctx = egui::Context::default();
+        let mut screen = Screen::default();
+        let frame = |display| {
+            Some(Picture::Frame(Frame {
+                display,
+                image: egui::ColorImage::filled([4, 3], Color32::WHITE),
+            }))
+        };
+
+        screen.present(&ctx, frame(0));
+        let id = screen.texture.as_ref().unwrap().id();
+        screen.present(&ctx, None);
+        assert_eq!(screen.texture.as_ref().unwrap().id(), id);
+
+        screen.present(&ctx, Some(Picture::Paused("Пауза".to_owned())));
+        assert!(!screen.live);
+        assert_eq!(screen.texture.as_ref().unwrap().id(), id);
+
+        screen.monitor = 1;
+        screen.present(&ctx, frame(0));
+        assert!(!screen.live);
+        screen.present(&ctx, frame(1));
+        assert!(screen.live);
+        assert_eq!(screen.texture.as_ref().unwrap().id(), id);
+    }
 }
