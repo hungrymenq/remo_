@@ -2,7 +2,11 @@ use std::{future::pending, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use eframe::egui::ColorImage;
-use openh264::{decoder::Decoder, formats::YUVSource};
+use openh264::{
+    OpenH264API,
+    decoder::{Decoder, DecoderConfig, Flush},
+    formats::YUVSource,
+};
 use tokio::{
     sync::mpsc,
     time::{Instant, sleep_until, timeout},
@@ -13,35 +17,85 @@ use super::{Output, Phase, SIZE_TIMEOUT, transport::Stream};
 const MAX_PACKET: usize = 4 * 1024 * 1024;
 const RESET_VIDEO: &[u8] = &[17];
 const RESET_TIMEOUT: Duration = Duration::from_secs(6);
+const DECODER_FRAME_PENDING: i64 = 0x01;
+// OpenH264 также выставляет dsOutOfMemory при исчерпании буферов опорных кадров.
+const DECODER_BUFFER_ERROR: i64 = 0x4000;
+const GOOD_FRAMES_TO_RESET_BUDGET: u8 = 60;
 
 #[derive(Clone, Copy)]
 pub struct Profile {
     pub size: usize,
     pub fps: u8,
     pub bit_rate: u32,
+    pub encoder: Encoder,
 }
 
-pub fn profiles(wifi: bool) -> [Profile; 2] {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Encoder {
+    Default,
+    Baseline,
+    Software,
+}
+
+pub fn profiles(wifi: bool) -> [Profile; 3] {
+    let baseline = Profile {
+        size: 800,
+        fps: 20,
+        bit_rate: 1_500_000,
+        encoder: Encoder::Baseline,
+    };
     [
         if wifi {
             Profile {
                 size: 1024,
                 fps: 24,
                 bit_rate: 2_500_000,
+                encoder: Encoder::Default,
             }
         } else {
             Profile {
                 size: 1280,
                 fps: 30,
                 bit_rate: 4_000_000,
+                encoder: Encoder::Default,
             }
         },
+        baseline,
         Profile {
-            size: 800,
-            fps: 20,
-            bit_rate: 1_500_000,
+            encoder: Encoder::Software,
+            ..baseline
         },
     ]
+}
+
+#[derive(Default)]
+struct Recovery {
+    failures: u8,
+    good_frames: u8,
+}
+
+impl Recovery {
+    fn can_reset(&mut self, code: i64) -> bool {
+        self.good_frames = 0;
+        self.failures += 1;
+        (code <= 0 || code & DECODER_BUFFER_ERROR == 0) && self.failures <= 2
+    }
+
+    fn decoded_frame(&mut self) {
+        if self.failures != 0 {
+            self.good_frames += 1;
+            if self.good_frames >= GOOD_FRAMES_TO_RESET_BUDGET {
+                *self = Self::default();
+            }
+        }
+    }
+}
+
+fn new_decoder() -> Result<Decoder, openh264::Error> {
+    Decoder::with_api_config(
+        OpenH264API::from_source(),
+        DecoderConfig::new().flush_after_decode(Flush::NoFlush),
+    )
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -50,6 +104,10 @@ pub enum VideoError {
     FrameTimeout,
     #[error("Не удалось восстановить декодирование видеопотока Android")]
     Decoder(#[source] openh264::Error),
+    #[error("Android остановил захват экрана")]
+    CaptureStopped,
+    #[error("На телефоне недоступен совместимый программный кодировщик H.264")]
+    NoSoftwareEncoder,
 }
 
 pub struct Packet {
@@ -77,6 +135,9 @@ pub async fn read(
     timeout(SIZE_TIMEOUT, stream.read_exact(&mut codec))
         .await
         .context(VideoError::FrameTimeout)??;
+    if matches!(u32::from_be_bytes(codec), 0 | 1) {
+        return Err(VideoError::CaptureStopped.into());
+    }
     ensure!(&codec == b"h264", "Android не запустил кодировщик H.264");
     timeout(SIZE_TIMEOUT, stream.read_exact(&mut dimensions))
         .await
@@ -152,13 +213,13 @@ pub fn decode(
     output: &Output,
     profile: Profile,
 ) -> Result<()> {
-    let mut decoder = Decoder::new().context("Не удалось запустить декодер H.264")?;
+    let mut decoder = new_decoder().context("Не удалось запустить декодер H.264")?;
     let mut rgb = Vec::new();
     let mut config = Vec::new();
     let mut new_config = false;
     let mut live = false;
     let mut waiting = false;
-    let mut failures = 0;
+    let mut recovery = Recovery::default();
     while let Some(packet) = packets.blocking_recv() {
         if packet.config {
             if !new_config {
@@ -187,21 +248,27 @@ pub fn decode(
         let frame = match decoder.decode(&payload) {
             Ok(Some(frame)) => frame,
             Ok(None) => continue,
+            Err(error) if error.native_code() == DECODER_FRAME_PENDING => continue,
             Err(error) => {
-                failures += 1;
-                tracing::warn!(причина = %error, попытка = failures, "Декодер Android потерял кадр H.264");
-                if failures > 2 {
+                let code = error.native_code();
+                let can_reset = recovery.can_reset(code);
+                tracing::warn!(
+                    код = code,
+                    попытка = recovery.failures,
+                    "Декодер Android потерял кадр H.264"
+                );
+                output.publish(Phase::Recovering);
+                if !can_reset {
                     return Err(VideoError::Decoder(error).into());
                 }
                 live = false;
                 waiting = true;
-                decoder = Decoder::new().context("Не удалось перезапустить декодер H.264")?;
-                output.publish(Phase::Recovering);
+                decoder = new_decoder().context("Не удалось перезапустить декодер H.264")?;
                 let _ = reset.try_send(());
                 continue;
             }
         };
-        failures = 0;
+        recovery.decoded_frame();
         let (width, height) = frame.dimensions();
         ensure!(
             (1..=profile.size).contains(&width) && (1..=profile.size).contains(&height),
@@ -229,7 +296,7 @@ mod tests {
 
     use eframe::egui;
     use openh264::{
-        encoder::Encoder,
+        encoder::{Encoder, EncoderConfig, FrameRate, IntraFramePeriod},
         formats::{RgbSliceU8, YUVBuffer},
     };
     use tokio::sync::watch;
@@ -247,6 +314,51 @@ mod tests {
         assert_eq!(packet_meta(&header).unwrap(), (300, true, false));
         header[8..].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(packet_meta(&header).is_err());
+    }
+
+    #[test]
+    fn isolated_good_frames_do_not_restart_the_recovery_budget() {
+        let mut recovery = Recovery::default();
+        assert!(recovery.can_reset(4));
+        recovery.decoded_frame();
+        assert!(recovery.can_reset(4));
+        for _ in 0..14 {
+            recovery.decoded_frame();
+        }
+        assert!(!recovery.can_reset(4));
+        assert!(!Recovery::default().can_reset(DECODER_BUFFER_ERROR));
+
+        let mut stable = Recovery::default();
+        assert!(stable.can_reset(4));
+        assert!(stable.can_reset(4));
+        for _ in 0..GOOD_FRAMES_TO_RESET_BUDGET {
+            stable.decoded_frame();
+        }
+        assert!(stable.can_reset(4));
+    }
+
+    #[test]
+    fn decodes_continuous_screen_video_without_forcing_a_flush() {
+        let config = EncoderConfig::new()
+            .max_frame_rate(FrameRate::from_hz(24.0))
+            .skip_frames(false)
+            .intra_frame_period(IntraFramePeriod::from_num_frames(24));
+        let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), config).unwrap();
+        let mut decoder = new_decoder().unwrap();
+        let dimensions = (128, 64);
+        let mut rgb = vec![32; dimensions.0 * dimensions.1 * 3];
+        for index in 0..144 {
+            rgb.iter_mut()
+                .skip(index % 40)
+                .step_by(41)
+                .for_each(|sample| *sample = index as u8);
+            let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb, dimensions));
+            let video = encoder.encode(&yuv).unwrap().to_vec();
+            assert_eq!(
+                decoder.decode(&video).unwrap().unwrap().dimensions(),
+                dimensions
+            );
+        }
     }
 
     fn frame(dimensions: (usize, usize)) -> Packet {

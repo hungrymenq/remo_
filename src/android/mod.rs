@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use eframe::egui::{self, ColorImage};
 use tokio::{
     runtime::Handle,
@@ -163,20 +163,24 @@ async fn stream_profiles(
     cancel: &CancellationToken,
     wifi: bool,
 ) -> Result<()> {
-    let [initial, fallback] = video::profiles(wifi);
-    while commands.try_recv().is_ok() {}
-    let result = try_profile(client, output, commands, cancel, initial).await;
-    if cancel.is_cancelled()
-        || !result
-            .as_ref()
-            .is_err_and(|error| error.downcast_ref::<video::VideoError>().is_some())
-    {
-        return result;
+    let mut previous = None;
+    for profile in video::profiles(wifi) {
+        while commands.try_recv().is_ok() {}
+        let error = match try_profile(client, output, commands, cancel, profile).await {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        match error.downcast_ref::<video::VideoError>() {
+            Some(video::VideoError::NoSoftwareEncoder) => return Err(previous.unwrap_or(error)),
+            Some(_) if profile.encoder != video::Encoder::Software && !cancel.is_cancelled() => {
+                tracing::info!(причина = %format_args!("{error:#}"), "Перезапускаю видео Android в режиме совместимости");
+                previous = Some(error);
+                output.publish(Phase::Recovering);
+            }
+            _ => return Err(error),
+        }
     }
-    tracing::info!("Перезапускаю видео Android с меньшим разрешением");
-    output.publish(Phase::Recovering);
-    while commands.try_recv().is_ok() {}
-    try_profile(client, output, commands, cancel, fallback).await
+    Ok(())
 }
 
 async fn try_profile(
@@ -217,8 +221,23 @@ async fn mirror(
     timeout(Duration::from_secs(15), upload(client, name))
         .await
         .context("Не удалось вовремя передать компонент Android")??;
+    let mut codec_options = String::new();
+    if profile.encoder != video::Encoder::Default {
+        // AVC Baseline, уровень 3.1 и ключевой кадр раз в секунду.
+        codec_options
+            .push_str(" video_codec_options=profile:int=1,level:int=512,i-frame-interval:int=1");
+    }
+    if profile.encoder == video::Encoder::Software {
+        let encoder = software_encoder(client, name).await?;
+        tracing::info!(
+            кодировщик = encoder,
+            "Запускаю программный кодировщик Android"
+        );
+        codec_options.push_str(" video_encoder=");
+        codec_options.push_str(encoder);
+    }
     let command = format!(
-        "shell:CLASSPATH={name} app_process / com.genymobile.scrcpy.Server {VERSION} scid={id:08x} log_level=warn tunnel_forward=true audio=false video_codec=h264 max_size={} max_fps={} video_bit_rate={} control=true clipboard_autosync=false send_device_meta=false cleanup=true",
+        "shell:CLASSPATH={name} app_process / com.genymobile.scrcpy.Server {VERSION} scid={id:08x} log_level=warn tunnel_forward=true audio=false video_codec=h264 max_size={} max_fps={} video_bit_rate={} control=true clipboard_autosync=false send_device_meta=false cleanup=true{codec_options}",
         profile.size, profile.fps, profile.bit_rate,
     );
     let mut shell = client
@@ -247,7 +266,40 @@ async fn mirror(
 
 async fn supervise(shell: &mut transport::Stream) -> Result<()> {
     while shell.read_chunk().await?.is_some() {}
-    bail!("Android завершил захват. Проверьте, что экран разблокирован и отладка разрешена")
+    Err(video::VideoError::CaptureStopped.into())
+}
+
+async fn software_encoder(client: &mut transport::Client, name: &str) -> Result<&'static str> {
+    let command = format!(
+        "shell:CLASSPATH={name} app_process / com.genymobile.scrcpy.Server {VERSION} list_encoders=true cleanup=false"
+    );
+    let encoder = timeout(Duration::from_secs(5), async {
+        let mut output = Vec::new();
+        if let Some(mut stream) = client.open(&command).await? {
+            while let Some(chunk) = stream.read_chunk().await? {
+                if output.len() + chunk.len() > 16 * 1024 {
+                    return Ok::<_, anyhow::Error>(None);
+                }
+                output.extend(chunk);
+            }
+        }
+        Ok(choose_software_encoder(&String::from_utf8_lossy(&output)))
+    })
+    .await
+    .context(video::VideoError::NoSoftwareEncoder)??;
+    encoder.context(video::VideoError::NoSoftwareEncoder)
+}
+
+fn choose_software_encoder(output: &str) -> Option<&'static str> {
+    ["c2.android.avc.encoder", "OMX.google.h264.encoder"]
+        .into_iter()
+        .find(|&encoder| {
+            output.lines().any(|line| {
+                let mut arguments = line.split_ascii_whitespace();
+                arguments.any(|arg| arg == "--video-codec=h264")
+                    && arguments.any(|arg| arg.strip_prefix("--video-encoder=") == Some(encoder))
+            })
+        })
 }
 
 async fn upload(client: &mut transport::Client, name: &str) -> Result<()> {
@@ -306,6 +358,19 @@ async fn sockets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chooses_a_listed_software_avc_encoder() {
+        let list = "[server] INFO: List of video encoders:\n    --video-codec=h264 --video-encoder=c2.vendor.avc.encoder (hw)\n    --video-codec=h264 --video-encoder=c2.android.avc.encoder (sw)\n";
+        assert_eq!(
+            choose_software_encoder(list),
+            Some("c2.android.avc.encoder")
+        );
+        assert_eq!(
+            choose_software_encoder("--video-codec=h265 --video-encoder=c2.android.avc.encoder"),
+            None
+        );
+    }
 
     #[test]
     fn official_server_digest_matches_pinned_release() {

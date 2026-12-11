@@ -1,3 +1,7 @@
+mod wifi;
+
+use std::collections::BTreeMap;
+
 use eframe::egui::{
     self, Color32, Context, Event, Id, Key, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui,
     pos2, vec2,
@@ -38,6 +42,7 @@ pub struct Panel {
     active: Option<(PhoneId, Session)>,
     phase: Option<Phase>,
     texture: Option<TextureHandle>,
+    view_aspect: Option<f32>,
     control: bool,
     touch: Option<Point>,
     input_error: Option<&'static str>,
@@ -116,6 +121,7 @@ impl Panel {
                     texture.set(image, TextureOptions::LINEAR);
                 } else {
                     self.release_input();
+                    self.view_aspect = Some(view_aspect(self.view_aspect, image.resolution()));
                     self.texture =
                         Some(ctx.load_texture("экран Android", image, TextureOptions::LINEAR));
                 }
@@ -125,6 +131,7 @@ impl Panel {
                 self.control = false;
                 self.touch = None;
                 self.texture = None;
+                self.view_aspect = None;
                 if is_usb {
                     self.scan(runtime, ctx);
                 }
@@ -249,6 +256,7 @@ impl Panel {
             return;
         }
         self.texture = None;
+        self.view_aspect = None;
         self.control = false;
         self.input_error = None;
         self.phase = Some(Phase::Connecting);
@@ -351,18 +359,6 @@ impl Panel {
                 }
             });
         if viewing && self.texture.is_some() {
-            match self.phase {
-                Some(Phase::Recovering) => {
-                    ui.small("Восстанавливаю видео…");
-                }
-                Some(Phase::Reconnecting) => {
-                    ui.small("Переподключаю к телефону по Wi‑Fi…");
-                }
-                Some(Phase::Starting) => {
-                    ui.small("Запускаю передачу экрана…");
-                }
-                _ => {}
-            }
             self.canvas(ui, live && self.control && !input_blocked);
         } else if viewing {
             ui.horizontal(|ui| {
@@ -451,14 +447,32 @@ impl Panel {
         let Some(texture) = &self.texture else { return };
         let region = ui.allocate_space(ui.available_size().max(vec2(1.0, 1.0))).1;
         let native = texture.resolution_vec2();
-        let scale = (region.width() / native.x).min(region.height() / native.y);
-        let rect = Rect::from_center_size(region.center(), native * scale);
+        let aspect = self.view_aspect.unwrap_or(native.x / native.y);
+        let rect = video_rect(region, aspect);
         ui.painter().image(
             texture.id(),
             rect,
             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
             Color32::WHITE,
         );
+        if let Some(message) = match self.phase {
+            Some(Phase::Recovering) => Some("Восстанавливаю видео…"),
+            Some(Phase::Reconnecting) => Some("Переподключаю к телефону по Wi‑Fi…"),
+            Some(Phase::Starting) => Some("Запускаю передачу экрана…"),
+            _ => None,
+        } {
+            let galley = ui.painter().layout_no_wrap(
+                message.to_owned(),
+                egui::TextStyle::Small.resolve(ui.style()),
+                ui.visuals().text_color(),
+            );
+            let position = region.min + vec2(12.0, 10.0);
+            let background = Rect::from_min_size(position, galley.size()).expand2(vec2(6.0, 3.0));
+            ui.painter()
+                .rect_filled(background, 5, ui.visuals().window_fill());
+            ui.painter()
+                .galley(position, galley, ui.visuals().text_color());
+        }
         let id = Id::unique("ввод Android");
         if !interactive || !ui.input(|input| input.focused) {
             self.release_input();
@@ -483,8 +497,8 @@ impl Panel {
             });
         }
         let at = |pos: Pos2| Point {
-            x: ((pos.x - rect.left()) / scale).clamp(0.0, native.x - 1.0) as u32,
-            y: ((pos.y - rect.top()) / scale).clamp(0.0, native.y - 1.0) as u32,
+            x: ((pos.x - rect.left()) * native.x / rect.width()).clamp(0.0, native.x - 1.0) as u32,
+            y: ((pos.y - rect.top()) * native.y / rect.height()).clamp(0.0, native.y - 1.0) as u32,
             width: native.x as u16,
             height: native.y as u16,
         };
@@ -574,6 +588,19 @@ impl Panel {
     }
 }
 
+fn view_aspect(previous: Option<f32>, [width, height]: [usize; 2]) -> f32 {
+    let current = width as f32 / height as f32;
+    // Округление размера кодировщиком может немного изменить пропорции кадра.
+    previous
+        .filter(|aspect| (current / aspect - 1.0).abs() < 0.03)
+        .unwrap_or(current)
+}
+
+fn video_rect(region: Rect, aspect: f32) -> Rect {
+    let width = region.width().min(region.height() * aspect);
+    Rect::from_center_size(region.center(), vec2(width, width / aspect))
+}
+
 fn device_title(device: &DeviceInfo) -> String {
     let product = device
         .product_string()
@@ -614,6 +641,19 @@ fn keycode(key: Key, physical: Option<Key>, modifiers: egui::Modifiers) -> Optio
         _ => return None,
     })
 }
-mod wifi;
 
-use std::collections::BTreeMap;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_resolution_keeps_the_same_rect_and_rotation_refits() {
+        let window = Rect::from_min_size(pos2(10.0, 40.0), vec2(1160.0, 960.0));
+        let before = view_aspect(None, [460, 1024]);
+        let fallback = view_aspect(Some(before), [360, 800]);
+        assert_eq!(video_rect(window, before), video_rect(window, fallback));
+        let landscape = video_rect(window, view_aspect(Some(fallback), [800, 360]));
+        assert!(landscape.width() > landscape.height());
+        assert_eq!(landscape.center(), window.center());
+    }
+}
