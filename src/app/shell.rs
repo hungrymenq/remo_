@@ -4,11 +4,13 @@ use eframe::egui::{
 
 use crate::ui::{file_manager::Icon, session_nav, theme};
 
-use super::Desktop;
+use super::{ActiveSession, Desktop};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Dialog {
     Add,
+    #[cfg(all(windows, feature = "android"))]
+    Android,
     #[cfg(feature = "agent")]
     Token,
     #[cfg(feature = "agent")]
@@ -21,6 +23,8 @@ impl Dialog {
     fn title(self) -> &'static str {
         match self {
             Self::Add => "Добавить подключение",
+            #[cfg(all(windows, feature = "android"))]
+            Self::Android => "Android по USB",
             #[cfg(feature = "agent")]
             Self::Token => "Ввести токен",
             #[cfg(feature = "agent")]
@@ -35,6 +39,8 @@ impl Desktop {
     fn open_dialog(&mut self, dialog: Dialog) {
         #[cfg(feature = "agent")]
         self.devices.release_input();
+        #[cfg(all(windows, feature = "android"))]
+        self.android.release_input();
         self.dialog = Some(dialog);
     }
 
@@ -134,23 +140,26 @@ impl Desktop {
     }
 
     fn connection_cards(&mut self, ui: &mut egui::Ui, compact: bool) {
-        #[cfg(feature = "agent")]
-        let ssh_active = !self.peer_active;
-        #[cfg(not(feature = "agent"))]
-        let ssh_active = true;
-        let ssh_clicked = self.workspace.cards(ui, compact, ssh_active);
-        #[cfg(feature = "agent")]
+        if self
+            .workspace
+            .cards(ui, compact, self.active == ActiveSession::Ssh)
         {
-            if ssh_clicked {
-                self.devices.hide_screen();
-                self.peer_active = false;
-            }
-            if self.devices.cards(ui, compact, self.peer_active) {
-                self.peer_active = true;
-            }
+            self.select_session(ActiveSession::Ssh);
         }
-        #[cfg(not(feature = "agent"))]
-        let _ = ssh_clicked;
+        #[cfg(feature = "agent")]
+        if self
+            .devices
+            .cards(ui, compact, self.active == ActiveSession::Peer)
+        {
+            self.select_session(ActiveSession::Peer);
+        }
+        #[cfg(all(windows, feature = "android"))]
+        if self
+            .android
+            .cards(ui, compact, self.active == ActiveSession::Android)
+        {
+            self.select_session(ActiveSession::Android);
+        }
     }
 
     fn update_controls(&mut self, ui: &mut egui::Ui) {
@@ -277,6 +286,14 @@ impl Desktop {
         ui.separator();
         ui.label(format!("Версия {}", env!("CARGO_PKG_VERSION")));
         ui.label(format!("Ревизия {}", env!("GIT_HASH")));
+        #[cfg(all(windows, feature = "android"))]
+        ui.collapsing("Лицензии компонентов Android", |ui| {
+            ui.label("Genymobile scrcpy, версия 3.3.4");
+            ui.monospace(crate::android::THIRD_PARTY_LICENSE);
+            ui.separator();
+            ui.label("Cisco OpenH264");
+            ui.monospace(crate::android::DECODER_LICENSE);
+        });
     }
 
     pub(super) fn modal(&mut self, ctx: &Context) {
@@ -297,10 +314,19 @@ impl Desktop {
                 .max_height((ctx.content_rect().height() - 100.0).max(150.0))
                 .show(ui, |ui| match dialog {
                     Dialog::Add => self.add_contents(ui),
+                    #[cfg(all(windows, feature = "android"))]
+                    Dialog::Android => {
+                        if let Some(vault) = &self.vault
+                            && self.android.picker(ui, &self.runtime, vault)
+                        {
+                            self.select_session(ActiveSession::Android);
+                            self.dialog = None;
+                        }
+                    }
                     #[cfg(feature = "agent")]
                     Dialog::Token => {
                         if self.devices.connect_token(ui) {
-                            self.peer_active = true;
+                            self.select_session(ActiveSession::Peer);
                             self.dialog = None;
                         }
                     }
@@ -317,13 +343,14 @@ impl Desktop {
 
     fn add_contents(&mut self, ui: &mut egui::Ui) {
         if ui.button("Подключиться по SSH").clicked() {
-            #[cfg(feature = "agent")]
-            {
-                self.devices.hide_screen();
-                self.peer_active = false;
-            }
+            self.select_session(ActiveSession::Ssh);
             self.workspace.open_add();
             self.dialog = None;
+        }
+        #[cfg(all(windows, feature = "android"))]
+        if ui.button("Android по USB").clicked() {
+            self.android.scan(&self.runtime, ui.ctx());
+            self.open_dialog(Dialog::Android);
         }
         #[cfg(feature = "agent")]
         {
@@ -365,7 +392,7 @@ impl Desktop {
                         ui.horizontal(|ui| {
                             #[cfg(all(windows, feature = "remote-screen"))]
                             {
-                                if self.peer_active {
+                                if self.active == ActiveSession::Peer {
                                     self.devices.fullscreen_controls(ui);
                                 }
                                 if self.devices.has_incoming_desktop() {

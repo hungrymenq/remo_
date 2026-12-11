@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(all(windows, feature = "android"))]
+mod android;
 mod app;
 mod config;
 mod logging;

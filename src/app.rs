@@ -22,6 +22,15 @@ mod shell;
 
 use shell::Dialog;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveSession {
+    Ssh,
+    #[cfg(feature = "agent")]
+    Peer,
+    #[cfg(all(windows, feature = "android"))]
+    Android,
+}
+
 enum Event {
     Vault(Result<UnlockedVault, vault::Error>),
     Autostart(anyhow::Result<bool>),
@@ -48,6 +57,8 @@ pub struct Desktop {
     mcp: mcp::Panel,
     #[cfg(feature = "agent")]
     devices: crate::ui::devices::Panel,
+    #[cfg(all(windows, feature = "android"))]
+    android: crate::ui::android::Panel,
     update: Option<Available>,
     checking_update: bool,
     installing_update: bool,
@@ -59,8 +70,7 @@ pub struct Desktop {
     settings_error: Option<String>,
     dialog: Option<Dialog>,
     collapsed: bool,
-    #[cfg(feature = "agent")]
-    peer_active: bool,
+    active: ActiveSession,
     reveal_fullscreen: bool,
     fullscreen: bool,
     quitting: bool,
@@ -98,6 +108,8 @@ impl Desktop {
             mcp: mcp::Panel::default(),
             #[cfg(feature = "agent")]
             devices,
+            #[cfg(all(windows, feature = "android"))]
+            android: crate::ui::android::Panel::default(),
             update: None,
             checking_update: false,
             installing_update: false,
@@ -109,8 +121,7 @@ impl Desktop {
             settings_error: None,
             dialog: None,
             collapsed: false,
-            #[cfg(feature = "agent")]
-            peer_active: false,
+            active: ActiveSession::Ssh,
             reveal_fullscreen: false,
             fullscreen: false,
             quitting: false,
@@ -219,6 +230,8 @@ impl Desktop {
                             );
                             #[cfg(feature = "agent")]
                             self.devices.unlock(vault.clone());
+                            #[cfg(all(windows, feature = "android"))]
+                            self.android.scan(&self.runtime, ctx);
                             self.vault = Some(vault);
                             self.creating_vault = false;
                             tracing::info!("Хранилище разблокировано");
@@ -229,10 +242,14 @@ impl Desktop {
                             #[cfg(feature = "agent")]
                             let minimize = {
                                 use crate::config::devices::StartMode;
-                                self.peer_active = self.devices.has_selection();
+                                if self.devices.has_selection() {
+                                    self.active = ActiveSession::Peer;
+                                }
                                 self.dialog = match self.settings.device_mode {
                                     StartMode::Receive => Some(Dialog::MyToken),
-                                    StartMode::Connect if !self.peer_active => Some(Dialog::Token),
+                                    StartMode::Connect if self.active != ActiveSession::Peer => {
+                                        Some(Dialog::Token)
+                                    }
                                     _ => None,
                                 };
                                 self.devices.should_minimize()
@@ -306,6 +323,20 @@ impl Desktop {
         self.reveal_fullscreen = false;
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
     }
+
+    fn select_session(&mut self, active: ActiveSession) {
+        if self.active != active {
+            #[cfg(feature = "agent")]
+            if self.active == ActiveSession::Peer {
+                self.devices.hide_screen();
+            }
+            #[cfg(all(windows, feature = "android"))]
+            if self.active == ActiveSession::Android {
+                self.android.release_input();
+            }
+            self.active = active;
+        }
+    }
 }
 
 impl eframe::App for Desktop {
@@ -314,6 +345,8 @@ impl eframe::App for Desktop {
         tasks.extend(self.mcp.stop());
         #[cfg(feature = "agent")]
         tasks.extend(self.devices.shutdown());
+        #[cfg(all(windows, feature = "android"))]
+        tasks.extend(self.android.shutdown());
         let _ = self.closing.send(Shutdown {
             tasks,
             restart: self.restart,
@@ -323,6 +356,13 @@ impl eframe::App for Desktop {
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.receive_events(ctx);
         self.mcp.update(self.settings.mcp_port);
+        #[cfg(all(windows, feature = "android"))]
+        {
+            self.android.update(&self.runtime, ctx);
+            if !ctx.input(|input| input.focused) {
+                self.android.release_input();
+            }
+        }
         #[cfg(feature = "agent")]
         {
             self.devices.update();
@@ -410,9 +450,26 @@ impl eframe::App for Desktop {
             )
             .show(ui, |ui| {
                 #[cfg(feature = "agent")]
-                if self.vault.is_some() && self.peer_active {
+                if self.vault.is_some() && self.active == ActiveSession::Peer {
                     if self.devices.show(
                         ui,
+                        self.fullscreen,
+                        self.dialog.is_some()
+                            || self.reveal_fullscreen
+                            || self.workspace.dialog_open(),
+                    ) {
+                        self.toggle_fullscreen(&ctx);
+                    }
+                    return;
+                }
+                #[cfg(all(windows, feature = "android"))]
+                if self.active == ActiveSession::Android
+                    && let Some(vault) = &self.vault
+                {
+                    if self.android.show(
+                        ui,
+                        &self.runtime,
+                        vault,
                         self.fullscreen,
                         self.dialog.is_some()
                             || self.reveal_fullscreen

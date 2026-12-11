@@ -194,6 +194,8 @@ pub enum Icon {
     Shared,
     Json,
     Local,
+    #[cfg(all(windows, feature = "android"))]
+    Phone,
     Remote,
     Up,
     Right,
@@ -316,6 +318,11 @@ impl Icon {
                 box_at((1.5, 2.5), (14.5, 11.0));
                 path(&[(8.0, 11.0), (8.0, 14.0)]);
                 path(&[(5.0, 14.0), (11.0, 14.0)]);
+            }
+            #[cfg(all(windows, feature = "android"))]
+            Self::Phone => {
+                box_at((4.0, 1.0), (12.0, 15.0));
+                path(&[(7.0, 12.5), (9.0, 12.5)]);
             }
             Self::Remote => {
                 box_at((2.0, 2.0), (14.0, 7.0));

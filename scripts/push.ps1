@@ -23,7 +23,7 @@ function Invoke-Git {
 function Assert-Publishable {
     param([AllowEmptyCollection()] [string[]] $Paths)
     foreach ($path in $Paths) {
-        if ($path -notmatch '^(?:AGENTS\.md|DECISIONS\.md|PROJECT_INDEX\.md|README\.md|Cargo\.toml|Cargo\.lock|build\.rs|\.gitignore|\.gitattributes|\.cargo/config\.toml|\.github/workflows/[\w.-]+\.ya?ml|scripts/[\w.-]+\.(?:ps1|bat)|assets/[\w.-]+\.(?:md|txt|rgba|ttf)|src/(?:[\w.-]+/)*[\w.-]+\.rs)$') {
+        if ($path -notmatch '^(?:AGENTS\.md|DECISIONS\.md|PROJECT_INDEX\.md|README\.md|Cargo\.toml|Cargo\.lock|build\.rs|\.gitignore|\.gitattributes|\.cargo/config\.toml|\.github/workflows/[\w.-]+\.ya?ml|scripts/[\w.-]+\.(?:ps1|bat)|assets/(?:[\w.-]+\.(?:md|txt|rgba|ttf)|scrcpy-server-v3\.3\.4\.jar)|src/(?:[\w.-]+/)*[\w.-]+\.rs)$') {
             throw "Файл не входит в список публикации: $path. Проверьте, не содержит ли он личные данные."
         }
     }

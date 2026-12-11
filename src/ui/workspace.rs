@@ -307,6 +307,7 @@ impl Workspace {
                 protocol: "SSH",
                 icon: Icon::Remote,
                 status: self.status(&host.id),
+                detail: None,
                 selected: active && self.selected.as_ref() == Some(&host.id),
             };
             match ui

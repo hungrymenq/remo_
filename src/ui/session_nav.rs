@@ -14,6 +14,7 @@ pub struct Card<'a> {
     pub protocol: &'static str,
     pub icon: Icon,
     pub status: Status,
+    pub detail: Option<&'a str>,
     pub selected: bool,
 }
 
@@ -37,8 +38,9 @@ impl Card<'_> {
         let response = ui.interact(rect, ui.scope_id().with("сеанс"), egui::Sense::click());
         response.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, self.title));
         palette.card(ui, rect, self.selected || response.has_focus());
-        let latency = match self.status {
-            Status::Online(ms) => format!("{} · {ms} мс", self.protocol),
+        let latency = match (self.detail, self.status) {
+            (Some(detail), _) => format!("{} · {detail}", self.protocol),
+            (_, Status::Online(ms)) => format!("{} · {ms} мс", self.protocol),
             _ => format!("{} · {}", self.protocol, self.status.label()),
         };
         let response = response.on_hover_text(format!("{} · {latency}", self.title));

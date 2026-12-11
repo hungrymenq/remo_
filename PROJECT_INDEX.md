@@ -20,6 +20,7 @@
 | [ssh_client.rs](src/network/ssh_client.rs), [files.rs](src/network/files.rs), [monitor.rs](src/network/monitor.rs) | Аутентификация, PTY, SFTP и опрос хостов |
 | [src/network/p2p_agent.rs](src/network/p2p_agent.rs), [protocol.rs](src/network/p2p_agent/protocol.rs), [share.rs](src/network/p2p_agent/share.rs) | Сопряжение по QUIC, закрепление TLS-отпечатка и SFTP в общей папке |
 | [desktop.rs](src/network/p2p_agent/desktop.rs), [native.rs](src/network/p2p_agent/desktop/native.rs), [remote_screen.rs](src/ui/remote_screen.rs) | Поток рабочего стола, захват DXGI, ввод Windows и панель просмотра |
+| [android/mod.rs](src/android/mod.rs), [adb.rs](src/android/adb.rs), [control.rs](src/android/control.rs), [ui/android.rs](src/ui/android.rs) | USB-отладка Android, ключ в хранилище, сеанс захвата H.264, экран и ввод |
 | [terminal.rs](src/ui/terminal.rs), [file_manager.rs](src/ui/file_manager.rs) | Терминал и компоновка файлового менеджера |
 | [src/mcp/mod.rs](src/mcp/mod.rs), [transport.rs](src/mcp/transport.rs), [files.rs](src/mcp/files.rs), [ui/mcp.rs](src/ui/mcp.rs) | Инструменты MCP, HTTP и stdio, файловый доступ и настройки |
 | [src/updater/mod.rs](src/updater/mod.rs), [release.yml](.github/workflows/release.yml) | Проверка GitHub Releases, установка и упаковка для Windows/Linux |

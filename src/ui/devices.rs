@@ -598,6 +598,7 @@ impl Panel {
                 protocol: "P2P",
                 icon: Icon::Local,
                 status,
+                detail: None,
                 selected: active && self.selected.as_deref() == Some(id),
             };
             if let Some(action) = ui.push_id(("P2P", id), |ui| card.show(ui, compact)).inner {

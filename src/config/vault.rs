@@ -63,6 +63,21 @@ struct Contents {
     secrets: BTreeMap<String, Credentials>,
     #[serde(default)]
     devices: super::devices::Devices,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_secret"
+    )]
+    android_key: Option<SecretString>,
+}
+
+fn serialize_optional_secret<S: Serializer>(
+    key: &Option<SecretString>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    key.as_ref()
+        .map(ExposeSecret::expose_secret)
+        .serialize(serializer)
 }
 
 pub struct UnlockedVault {
@@ -75,6 +90,21 @@ pub struct UnlockedVault {
 pub type SharedVault = Arc<Mutex<UnlockedVault>>;
 
 impl UnlockedVault {
+    #[cfg(all(windows, feature = "android"))]
+    pub fn android_key(&self) -> Option<&SecretString> {
+        self.contents.android_key.as_ref()
+    }
+
+    #[cfg(all(windows, feature = "android"))]
+    pub fn store_android_key(&mut self, key: SecretString) -> Result<(), Error> {
+        let previous = self.contents.android_key.replace(key);
+        if let Err(error) = self.persist(true) {
+            self.contents.android_key = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "agent")]
     pub fn devices(&self) -> &super::devices::Devices {
         &self.contents.devices
