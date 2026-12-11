@@ -311,7 +311,7 @@ impl Panel {
         let live = viewing && matches!(self.phase, Some(Phase::Streaming));
         let toggle = !fullscreen
             && session_nav::toolbar(ui, |ui| {
-                let compact = ui.available_width() < 550.0;
+                let compact = ui.available_width() < 640.0;
                 ui.strong(if compact {
                     "Экран"
                 } else {
@@ -338,6 +338,7 @@ impl Panel {
                             self.navigation(ui);
                         }
                     });
+                    self.display_controls(ui);
                     if session_nav::icon_button(ui, Icon::Close, "Отключить Android", true)
                         .clicked()
                     {
@@ -440,6 +441,24 @@ impl Panel {
             if ui.button(label).clicked() {
                 self.send(control::key(code, 0, 0));
             }
+        }
+    }
+
+    pub fn display_controls(&self, ui: &mut Ui) {
+        if let Some((id, session)) = &self.active
+            && Some(id) == self.selected.as_ref()
+        {
+            ui.menu_button("Дисплей", |ui| {
+                for (label, on) in [("Погасить дисплей", false), ("Включить дисплей", true)]
+                {
+                    if ui.button(label).clicked() {
+                        session.display_power.send_replace(Some(on));
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Управлять физическим дисплеем телефона во время трансляции");
         }
     }
 

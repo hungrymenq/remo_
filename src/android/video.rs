@@ -12,7 +12,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 
-use super::{Output, Phase, SIZE_TIMEOUT, transport::Stream};
+use super::{Commands, Output, Phase, SIZE_TIMEOUT, control::display_power, transport::Stream};
 
 const MAX_PACKET: usize = 4 * 1024 * 1024;
 const RESET_VIDEO: &[u8] = &[17];
@@ -171,13 +171,17 @@ pub async fn read(
 
 pub async fn control(
     mut stream: Stream,
-    commands: &mut mpsc::Receiver<Vec<u8>>,
+    commands: &mut Commands,
     mut resets: mpsc::Receiver<()>,
     output: &Output,
 ) -> Result<()> {
     let mut status = output.status.subscribe();
     let mut deadline = Some(Instant::now() + SIZE_TIMEOUT);
     let mut reset_open = true;
+    let initial_power = *commands.display_power.borrow_and_update();
+    if let Some(on) = initial_power {
+        stream.write_all(&display_power(on)).await?;
+    }
     loop {
         if matches!(*status.borrow_and_update(), Phase::Streaming) {
             deadline = None;
@@ -199,7 +203,16 @@ pub async fn control(
             () = async { match deadline { Some(deadline) => sleep_until(deadline).await, None => pending().await } } => {
                 return Err(VideoError::FrameTimeout.into());
             }
-            bytes = commands.recv() => {
+            result = commands.display_power.changed() => {
+                if result.is_err() {
+                    return Ok(());
+                }
+                let power = *commands.display_power.borrow_and_update();
+                if let Some(on) = power {
+                    stream.write_all(&display_power(on)).await?;
+                }
+            }
+            bytes = commands.input.recv() => {
                 let Some(bytes) = bytes else { return Ok(()) };
                 stream.write_all(&bytes).await?;
             }

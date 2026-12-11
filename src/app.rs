@@ -33,6 +33,8 @@ enum ActiveSession {
 
 enum Event {
     Vault(Result<Box<UnlockedVault>, vault::Error>),
+    #[cfg(windows)]
+    WindowsUnlockChanged(anyhow::Result<bool>),
     Autostart(anyhow::Result<bool>),
     UpdateFound(anyhow::Result<Option<Available>>),
     UpdateInstalled(anyhow::Result<()>),
@@ -67,12 +69,18 @@ pub struct Desktop {
     tray: Option<Tray>,
     autostart: Option<bool>,
     autostart_pending: bool,
+    #[cfg(windows)]
+    windows_unlock: bool,
+    #[cfg(windows)]
+    windows_unlock_pending: bool,
     settings_error: Option<String>,
     dialog: Option<Dialog>,
     collapsed: bool,
     active: ActiveSession,
     reveal_fullscreen: bool,
     fullscreen: bool,
+    #[cfg(windows)]
+    fullscreen_was_maximized: bool,
     quitting: bool,
     workspace: Workspace,
     tray_rows: Option<Vec<(String, &'static str)>>,
@@ -118,12 +126,18 @@ impl Desktop {
             tray: None,
             autostart: None,
             autostart_pending: false,
+            #[cfg(windows)]
+            windows_unlock: false,
+            #[cfg(windows)]
+            windows_unlock_pending: false,
             settings_error: None,
             dialog: None,
             collapsed: false,
             active: ActiveSession::Ssh,
             reveal_fullscreen: false,
             fullscreen: false,
+            #[cfg(windows)]
+            fullscreen_was_maximized: false,
             quitting: false,
             workspace,
             tray_rows: None,
@@ -141,6 +155,8 @@ impl Desktop {
             });
         }
         app.query_autostart(ctx, None);
+        #[cfg(windows)]
+        app.open_vault_from_windows(ctx);
         app.check_update(ctx);
         app
     }
@@ -183,6 +199,46 @@ impl Desktop {
                 UnlockedVault::open(&path, &password)
             };
             let _ = sender.send(Event::Vault(result.map(Box::new)));
+            ctx.request_repaint();
+        });
+    }
+
+    #[cfg(windows)]
+    fn open_vault_from_windows(&mut self, ctx: &Context) {
+        if self.creating_vault {
+            return;
+        }
+        let path = self.paths.vault();
+        match vault::windows_unlock::enabled(&path) {
+            Ok(false) => return,
+            Ok(true) => self.windows_unlock = true,
+            Err(error) => {
+                tracing::warn!(причина = %error, "Не удалось проверить ключ авторазблокировки Windows");
+                return;
+            }
+        }
+        self.login.busy = true;
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn_blocking(move || {
+            let result = vault::windows_unlock::open(&path).map(Box::new);
+            let _ = sender.send(Event::Vault(result));
+            ctx.request_repaint();
+        });
+    }
+
+    #[cfg(windows)]
+    fn set_windows_unlock(&mut self, ctx: &Context, enabled: bool) {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        self.windows_unlock_pending = true;
+        self.settings_error = None;
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn_blocking(move || {
+            let result = vault::windows_unlock::set(&vault, enabled).map(|()| enabled);
+            let _ = sender.send(Event::WindowsUnlockChanged(result));
             ctx.request_repaint();
         });
     }
@@ -264,8 +320,19 @@ impl Desktop {
                             }
                         }
                         Err(error) => {
-                            tracing::warn!(причина = %error, "Не удалось открыть хранилище");
+                            tracing::warn!(причина = %format_args!("{error:#}"), "Не удалось открыть хранилище");
                             self.login.error = Some(error.to_string());
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                Event::WindowsUnlockChanged(result) => {
+                    self.windows_unlock_pending = false;
+                    match result {
+                        Ok(enabled) => self.windows_unlock = enabled,
+                        Err(error) => {
+                            self.settings_error = Some(error.to_string());
+                            tracing::warn!(причина = %format_args!("{error:#}"), "Не удалось изменить авторазблокировку Windows");
                         }
                     }
                 }
@@ -324,6 +391,21 @@ impl Desktop {
     fn toggle_fullscreen(&mut self, ctx: &Context) {
         self.fullscreen = !self.fullscreen;
         self.reveal_fullscreen = false;
+        #[cfg(windows)]
+        {
+            // Обычное развёрнутое окно остаётся в композиции Windows при Print Screen.
+            // OpenGL-драйвер может переключить окно размером с монитор на прямой вывод.
+            if self.fullscreen {
+                self.fullscreen_was_maximized =
+                    ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+                ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(self.fullscreen_was_maximized));
+            }
+        }
+        #[cfg(not(windows))]
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
     }
 
@@ -422,18 +504,24 @@ impl eframe::App for Desktop {
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if ui.input(|input| {
-            input.events.iter().any(|event| {
-                matches!(
-                    event,
-                    egui::Event::Key {
-                        key: Key::F11,
-                        pressed: true,
-                        repeat: false,
-                        ..
-                    }
-                )
-            })
+        if ui.input_mut(|input| {
+            let mut toggle = false;
+            input.events.retain(|event| {
+                if let egui::Event::Key {
+                    key: Key::F11,
+                    modifiers,
+                    pressed,
+                    repeat,
+                    ..
+                } = event
+                    && modifiers.is_none()
+                {
+                    toggle |= *pressed && !*repeat && input.focused;
+                    return false;
+                }
+                true
+            });
+            toggle
         }) {
             self.toggle_fullscreen(&ctx);
         }

@@ -6,6 +6,9 @@ use crate::{
     network::files::{Command, Event, Transfer},
 };
 
+#[cfg(windows)]
+use crate::config::vault::windows_unlock;
+
 #[tokio::test]
 async fn joins_by_token_transfers_files_and_remembers_after_restart() -> Result<()> {
     let fixture = tempfile::tempdir()?;
@@ -18,6 +21,8 @@ async fn joins_by_token_transfers_files_and_remembers_after_restart() -> Result<
     let host_path = fixture.path().join("host.enc");
     let client_path = fixture.path().join("client.enc");
     let host = Arc::new(Mutex::new(UnlockedVault::create(&host_path, &password)?));
+    #[cfg(windows)]
+    windows_unlock::set(&host, true)?;
     let guest = Arc::new(Mutex::new(UnlockedVault::create(&client_path, &password)?));
     let server = Listener::start(host, root.clone(), 0, |_| {}).await?;
     let code = server.invite(Ipv4Addr::LOCALHOST, true)?;
@@ -98,7 +103,11 @@ async fn joins_by_token_transfers_files_and_remembers_after_restart() -> Result<
             .context("Завершение первого слушателя")??;
     }
 
-    let reopened_host = Arc::new(Mutex::new(UnlockedVault::open(&host_path, &password)?));
+    #[cfg(windows)]
+    let reopened_host = windows_unlock::open(&host_path)?;
+    #[cfg(not(windows))]
+    let reopened_host = UnlockedVault::open(&host_path, &password)?;
+    let reopened_host = Arc::new(Mutex::new(reopened_host));
     let restarted = Listener::start(reopened_host.clone(), root, port, |_| {}).await?;
     let saved = lock_vault(&reopened_guest)?
         .devices()

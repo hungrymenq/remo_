@@ -4,5 +4,6 @@
 /logs/
 /cache/
 *.enc
+vault.windows-key
 .env
 .env.*

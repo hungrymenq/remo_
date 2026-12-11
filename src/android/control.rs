@@ -56,6 +56,10 @@ pub fn key(code: u32, repeat: u32, meta: u32) -> Vec<u8> {
     bytes
 }
 
+pub fn display_power(on: bool) -> [u8; 2] {
+    [10, u8::from(on)]
+}
+
 pub fn text(value: &str, paste: bool) -> Vec<u8> {
     let mut bytes = Vec::new();
     if paste || !value.bytes().all(|byte| matches!(byte, 32..=126)) {
@@ -77,6 +81,12 @@ pub fn text(value: &str, paste: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_power_matches_scrcpy_wire_format() {
+        assert_eq!(display_power(false), [10, 0]);
+        assert_eq!(display_power(true), [10, 1]);
+    }
 
     #[test]
     fn clipboard_preserves_utf8_and_requests_paste() {

@@ -51,8 +51,14 @@ pub struct Session {
     pub phase: watch::Receiver<Phase>,
     pub frame: Arc<Mutex<Option<ColorImage>>>,
     pub input: mpsc::Sender<Vec<u8>>,
+    pub display_power: watch::Sender<Option<bool>>,
     pub cancel: CancellationToken,
     pub task: JoinHandle<()>,
+}
+
+struct Commands {
+    input: mpsc::Receiver<Vec<u8>>,
+    display_power: watch::Receiver<Option<bool>>,
 }
 
 struct Output {
@@ -78,7 +84,12 @@ impl Output {
 pub fn start(runtime: &Handle, ctx: egui::Context, target: Target, vault: SharedVault) -> Session {
     let (status, phase) = watch::channel(Phase::Connecting);
     let frame = Arc::new(Mutex::new(None));
-    let (input, commands) = mpsc::channel(64);
+    let (input, input_rx) = mpsc::channel(64);
+    let (display_power, display_power_rx) = watch::channel(None);
+    let commands = Commands {
+        input: input_rx,
+        display_power: display_power_rx,
+    };
     let cancel = CancellationToken::new();
     let stop = cancel.clone();
     let output = Arc::new(Output {
@@ -105,6 +116,7 @@ pub fn start(runtime: &Handle, ctx: egui::Context, target: Target, vault: Shared
         phase,
         frame,
         input,
+        display_power,
         cancel,
         task,
     }
@@ -114,7 +126,7 @@ async fn run(
     mut target: Target,
     vault: SharedVault,
     output: &Arc<Output>,
-    mut commands: mpsc::Receiver<Vec<u8>>,
+    mut commands: Commands,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let wifi = target.wifi();
@@ -159,13 +171,13 @@ async fn run(
 async fn stream_profiles(
     client: &mut transport::Client,
     output: &Arc<Output>,
-    commands: &mut mpsc::Receiver<Vec<u8>>,
+    commands: &mut Commands,
     cancel: &CancellationToken,
     wifi: bool,
 ) -> Result<()> {
     let mut previous = None;
     for profile in video::profiles(wifi) {
-        while commands.try_recv().is_ok() {}
+        while commands.input.try_recv().is_ok() {}
         let error = match try_profile(client, output, commands, cancel, profile).await {
             Ok(()) => return Ok(()),
             Err(error) => error,
@@ -186,7 +198,7 @@ async fn stream_profiles(
 async fn try_profile(
     client: &mut transport::Client,
     output: &Arc<Output>,
-    commands: &mut mpsc::Receiver<Vec<u8>>,
+    commands: &mut Commands,
     cancel: &CancellationToken,
     profile: video::Profile,
 ) -> Result<()> {
@@ -213,7 +225,7 @@ async fn try_profile(
 async fn mirror(
     client: &mut transport::Client,
     output: &Arc<Output>,
-    commands: &mut mpsc::Receiver<Vec<u8>>,
+    commands: &mut Commands,
     id: u32,
     name: &str,
     profile: video::Profile,
@@ -236,8 +248,9 @@ async fn mirror(
         codec_options.push_str(" video_encoder=");
         codec_options.push_str(encoder);
     }
+    let power_on = *commands.display_power.borrow() != Some(false);
     let command = format!(
-        "shell:CLASSPATH={name} app_process / com.genymobile.scrcpy.Server {VERSION} scid={id:08x} log_level=warn tunnel_forward=true audio=false video_codec=h264 max_size={} max_fps={} video_bit_rate={} control=true clipboard_autosync=false send_device_meta=false cleanup=true{codec_options}",
+        "shell:CLASSPATH={name} app_process / com.genymobile.scrcpy.Server {VERSION} scid={id:08x} log_level=warn tunnel_forward=true audio=false video_codec=h264 max_size={} max_fps={} video_bit_rate={} control=true clipboard_autosync=false send_device_meta=false cleanup=true power_on={power_on}{codec_options}",
         profile.size, profile.fps, profile.bit_rate,
     );
     let mut shell = client

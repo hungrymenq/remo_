@@ -222,6 +222,23 @@ impl Desktop {
         {
             self.query_autostart(&ctx, None);
         }
+        #[cfg(windows)]
+        if self.vault.is_some() {
+            let mut enabled = self.windows_unlock;
+            if ui
+                .add_enabled(
+                    !self.windows_unlock_pending,
+                    egui::Checkbox::new(&mut enabled, "Авторазблокировка хранилища после входа в Windows"),
+                )
+                .on_hover_text("Эта учётная запись Windows сможет открыть весь профиль remote-nexus без мастер-пароля.")
+                .changed()
+            {
+                self.set_windows_unlock(&ctx, enabled);
+            }
+            if self.windows_unlock_pending {
+                ui.spinner();
+            }
+        }
         if let Some(error) = &self.settings_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -422,6 +439,10 @@ impl Desktop {
                                 if self.devices.has_incoming_desktop() {
                                     self.devices.incoming_controls(ui, true);
                                 }
+                            }
+                            #[cfg(all(windows, feature = "android"))]
+                            if self.active == ActiveSession::Android {
+                                self.android.display_controls(ui);
                             }
                             ui.button("Выйти из полного экрана · F11").clicked()
                         })

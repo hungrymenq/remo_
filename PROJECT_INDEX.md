@@ -12,7 +12,7 @@
 | [Cargo.toml](Cargo.toml), [Cargo.lock](Cargo.lock), [.cargo/config.toml](.cargo/config.toml), [build.rs](build.rs) | Зависимости, параметры сборки и ревизия Git |
 | [src/main.rs](src/main.rs) | Запуск, каталоги, Tokio и завершение работы |
 | [src/app.rs](src/app.rs), [shell.rs](src/app/shell.rs), [session_nav.rs](src/ui/session_nav.rs) | Окно, фоновый обмен, сайдбар, модальные окна и панель активной сессии |
-| [src/config/mod.rs](src/config/mod.rs), [vault.rs](src/config/vault.rs), [hosts.rs](src/config/hosts.rs) | Портативные пути, настройки, шифрование и доверенные ключи |
+| [src/config/mod.rs](src/config/mod.rs), [vault.rs](src/config/vault.rs), [windows_unlock.rs](src/config/vault/windows_unlock.rs), [hosts.rs](src/config/hosts.rs) | Портативные пути, настройки, шифрование, авторазблокировка DPAPI и доверенные ключи |
 | [src/config/autostart.rs](src/config/autostart.rs) | Автозапуск Windows и Linux |
 | [src/config/devices.rs](src/config/devices.rs), [ui/devices.rs](src/ui/devices.rs) | Доверенные устройства, фоновые P2P-сессии, режимы токена и повторное подключение |
 | [src/logging.rs](src/logging.rs) | Журнал и суточная ротация |

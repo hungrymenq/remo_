@@ -17,6 +17,9 @@ use zeroize::Zeroizing;
 
 use super::write_atomic;
 
+#[cfg(windows)]
+pub mod windows_unlock;
+
 const FORMAT: [u8; 8] = *b"RNVAULT\x01";
 const SALT_BYTES: usize = 16;
 const NONCE_BYTES: usize = 24;
@@ -38,6 +41,9 @@ pub enum Error {
     Key,
     #[error("Не удалось зашифровать хранилище")]
     Encrypt,
+    #[cfg(windows)]
+    #[error("Авторазблокировка Windows недоступна. Введите мастер-пароль.")]
+    WindowsUnlock(#[source] anyhow::Error),
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -194,6 +200,13 @@ impl UnlockedVault {
     }
 
     pub fn open(path: &Path, password: &SecretString) -> Result<Self, Error> {
+        Self::open_with_key(path, |salt| derive_key(password, salt))
+    }
+
+    fn open_with_key(
+        path: &Path,
+        key: impl FnOnce(&[u8; SALT_BYTES]) -> Result<Zeroizing<[u8; 32]>, Error>,
+    ) -> Result<Self, Error> {
         let data = fs::read(path).map_err(Error::Read)?;
         let (header, ciphertext) = data.split_at_checked(HEADER_BYTES).ok_or(Error::Format)?;
         let (format, fields) = header.split_at(FORMAT.len());
@@ -203,7 +216,7 @@ impl UnlockedVault {
         let (salt, nonce) = fields.split_at(SALT_BYTES);
         let nonce: [u8; NONCE_BYTES] = nonce.try_into().map_err(|_| Error::Format)?;
         let salt: [u8; SALT_BYTES] = salt.try_into().map_err(|_| Error::Format)?;
-        let key = derive_key(password, &salt)?;
+        let key = key(&salt)?;
         let content = Zeroizing::new(
             XChaCha20Poly1305::new((&*key).into())
                 .decrypt(
