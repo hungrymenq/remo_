@@ -7,10 +7,10 @@ use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
 
 use crate::{
     android::{
-        self, Phase, Session,
+        self, Phase, Session, Target,
         control::{self, Point},
     },
-    config::vault::SharedVault,
+    config::vault::{AndroidWifi, SharedVault},
     network::ssh_client::Status,
 };
 
@@ -19,13 +19,23 @@ use super::{
     session_nav::{self, Action, Card},
 };
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum PhoneId {
+    Usb(DeviceId),
+    Wifi(String),
+}
+
 #[derive(Default)]
 pub struct Panel {
     devices: Vec<DeviceInfo>,
     scan: Option<oneshot::Receiver<anyhow::Result<Vec<DeviceInfo>>>>,
     scan_error: Option<String>,
-    selected: Option<DeviceId>,
-    active: Option<(DeviceId, Session)>,
+    saved_wifi: BTreeMap<String, AndroidWifi>,
+    pairing: wifi::Form,
+    wifi_address: String,
+    wifi_error: Option<String>,
+    selected: Option<PhoneId>,
+    active: Option<(PhoneId, Session)>,
     phase: Option<Phase>,
     texture: Option<TextureHandle>,
     control: bool,
@@ -34,6 +44,30 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub fn load_wifi(&mut self, vault: &SharedVault) {
+        if let Ok(vault) = vault.try_lock() {
+            self.saved_wifi.clone_from(vault.android_wifi());
+        }
+    }
+
+    pub fn clear_pairing_code(&mut self) {
+        self.pairing.clear_code();
+    }
+
+    pub fn wifi_picker(&mut self, ui: &mut Ui, runtime: &Handle, vault: &SharedVault) -> bool {
+        if self.active.is_some() {
+            ui.label("Завершите текущий сеанс Android, чтобы подключить телефон по Wi‑Fi.");
+            return false;
+        }
+        let Some(id) = self.pairing.show(ui, runtime, vault) else {
+            return false;
+        };
+        self.load_wifi(vault);
+        self.select(PhoneId::Wifi(id.clone()));
+        self.start_selected(Target::Wifi { id, address: None }, ui, runtime, vault);
+        true
+    }
+
     pub fn scan(&mut self, runtime: &Handle, ctx: &Context) {
         if self.scan.is_some() {
             return;
@@ -48,7 +82,7 @@ impl Panel {
         });
     }
 
-    pub fn update(&mut self, runtime: &Handle, ctx: &Context) {
+    pub fn update(&mut self, runtime: &Handle, ctx: &Context, vault: Option<&SharedVault>) {
         if let Some(scan) = &mut self.scan {
             match scan.try_recv() {
                 Ok(Ok(devices)) => {
@@ -66,7 +100,9 @@ impl Panel {
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
         }
-        if let Some((_, session)) = &mut self.active {
+        if let Some((id, session)) = &mut self.active {
+            let changed = session.phase.has_changed().unwrap_or(true);
+            let is_usb = matches!(id, PhoneId::Usb(_));
             self.phase = Some(session.phase.borrow_and_update().clone());
             let image = session
                 .frame
@@ -89,7 +125,15 @@ impl Panel {
                 self.control = false;
                 self.touch = None;
                 self.texture = None;
-                self.scan(runtime, ctx);
+                if is_usb {
+                    self.scan(runtime, ctx);
+                }
+            }
+            if !is_usb
+                && changed
+                && let Some(vault) = vault
+            {
+                self.load_wifi(vault);
             }
         }
     }
@@ -120,67 +164,87 @@ impl Panel {
             }
         }
         if let Some(device) = chosen {
-            self.selected = Some(device.id());
-            self.start_selected(device, ui, runtime, vault);
+            self.select(PhoneId::Usb(device.id()));
+            self.start_selected(Target::Usb(Box::new(device)), ui, runtime, vault);
             return true;
         }
         false
     }
 
     pub fn cards(&mut self, ui: &mut Ui, compact: bool, active: bool) -> bool {
-        let mut clicked = false;
-        for device in &self.devices {
-            let id = device.id();
+        let mut clicked = None;
+        let mut disconnect = false;
+        let usb = self
+            .devices
+            .iter()
+            .map(|device| (PhoneId::Usb(device.id()), device_title(device), "USB"));
+        let wifi = self
+            .saved_wifi
+            .iter()
+            .map(|(id, device)| (PhoneId::Wifi(id.clone()), device.name.clone(), "Wi‑Fi"));
+        for (id, title, transport) in usb.chain(wifi) {
             let connected = self
                 .active
                 .as_ref()
-                .is_some_and(|(current, _)| *current == id);
+                .is_some_and(|(current, _)| current == &id);
             let (status, detail) = if connected {
                 match self.phase {
                     Some(Phase::Streaming) => (Status::Online(0), "Трансляция"),
                     Some(Phase::Authorizing) => (Status::Connecting, "Ждёт разрешения"),
+                    Some(Phase::Recovering) => (Status::Connecting, "Восстановление видео"),
+                    Some(Phase::Reconnecting) => (Status::Connecting, "Переподключение"),
                     _ => (Status::Connecting, "Подключение"),
                 }
             } else {
-                (Status::Offline, "Доступен по USB")
+                (Status::Offline, transport)
             };
             let card = Card {
-                title: &device_title(device),
+                title: &title,
                 protocol: "Android",
                 detail: Some(detail),
                 icon: Icon::Phone,
                 status,
-                selected: active && self.selected == Some(id),
+                selected: active && self.selected.as_ref() == Some(&id),
             };
             match ui
-                .push_id(("Android", id), |ui| card.show(ui, compact))
+                .push_id(("Android", &id), |ui| card.show(ui, compact))
                 .inner
             {
                 Some(Action::Select) => {
-                    self.selected = Some(id);
-                    clicked = true;
+                    clicked = Some(id);
                 }
                 Some(Action::Disconnect) => {
-                    if let Some((_, session)) = &self.active {
-                        session.cancel.cancel();
-                    }
+                    disconnect = true;
                 }
                 None => {}
             }
         }
-        if clicked {
+        if disconnect {
             self.release_input();
+            if let Some((_, session)) = &self.active {
+                session.cancel.cancel();
+            }
         }
-        clicked
+        if let Some(id) = clicked {
+            self.select(id);
+            return true;
+        }
+        false
     }
 
-    fn start_selected(
-        &mut self,
-        device: DeviceInfo,
-        ui: &Ui,
-        runtime: &Handle,
-        vault: &SharedVault,
-    ) {
+    fn select(&mut self, id: PhoneId) {
+        self.release_input();
+        if self.selected.as_ref() != Some(&id) {
+            self.wifi_address.clear();
+            self.wifi_error = None;
+            if matches!(self.phase, Some(Phase::Ended(_))) {
+                self.phase = None;
+            }
+        }
+        self.selected = Some(id);
+    }
+
+    fn start_selected(&mut self, target: Target, ui: &Ui, runtime: &Handle, vault: &SharedVault) {
         if self.active.is_some() {
             return;
         }
@@ -188,10 +252,12 @@ impl Panel {
         self.control = false;
         self.input_error = None;
         self.phase = Some(Phase::Connecting);
-        self.active = Some((
-            device.id(),
-            android::start(runtime, ui.ctx().clone(), device, vault.clone()),
-        ));
+        if let Some(id) = &self.selected {
+            self.active = Some((
+                id.clone(),
+                android::start(runtime, ui.ctx().clone(), target, vault.clone()),
+            ));
+        }
     }
 
     pub fn release_input(&mut self) {
@@ -233,7 +299,7 @@ impl Panel {
         let viewing = self
             .active
             .as_ref()
-            .is_some_and(|(current, _)| Some(*current) == self.selected);
+            .is_some_and(|(current, _)| Some(current) == self.selected.as_ref());
         let live = viewing && matches!(self.phase, Some(Phase::Streaming));
         let toggle = !fullscreen
             && session_nav::toolbar(ui, |ui| {
@@ -285,6 +351,18 @@ impl Panel {
                 }
             });
         if viewing && self.texture.is_some() {
+            match self.phase {
+                Some(Phase::Recovering) => {
+                    ui.small("Восстанавливаю видео…");
+                }
+                Some(Phase::Reconnecting) => {
+                    ui.small("Переподключаю к телефону по Wi‑Fi…");
+                }
+                Some(Phase::Starting) => {
+                    ui.small("Запускаю передачу экрана…");
+                }
+                _ => {}
+            }
             self.canvas(ui, live && self.control && !input_blocked);
         } else if viewing {
             ui.horizontal(|ui| {
@@ -292,6 +370,8 @@ impl Panel {
                 ui.label(match self.phase {
                     Some(Phase::Authorizing) => "Разблокируйте телефон и подтвердите запрос отладки USB. Для повторного входа разрешите этому компьютеру отладку постоянно.",
                     Some(Phase::Starting) => "Запускаю передачу экрана…",
+                    Some(Phase::Recovering) => "Восстанавливаю видео…",
+                    Some(Phase::Reconnecting) => "Переподключаю к телефону по Wi‑Fi…",
                     _ => "Подключаю телефон…",
                 });
             });
@@ -301,22 +381,62 @@ impl Panel {
             } else if let Some(Phase::Ended(message)) = &self.phase {
                 ui.label(message);
             }
-            if let Some(device) = self
-                .devices
-                .iter()
-                .find(|device| Some(device.id()) == self.selected)
-            {
-                ui.label(device_title(device));
-                if self.active.is_some() {
-                    ui.label("Завершите текущий сеанс Android, чтобы подключить этот телефон.");
-                } else if ui.button("Подключиться по USB").clicked() {
-                    self.start_selected(device.clone(), ui, runtime, vault);
-                }
-            } else {
-                ui.label("Выберите телефон через «Добавить → Android».");
-            }
+            self.connect_selected(ui, runtime, vault);
         }
         toggle
+    }
+
+    fn connect_selected(&mut self, ui: &mut Ui, runtime: &Handle, vault: &SharedVault) {
+        if self.active.is_some() {
+            ui.label("Завершите текущий сеанс Android, чтобы подключить этот телефон.");
+            return;
+        }
+        match self.selected.clone() {
+            Some(PhoneId::Wifi(id)) => {
+                let Some(device) = self.saved_wifi.get(&id) else {
+                    return;
+                };
+                ui.label(&device.name);
+                ui.label("Адрес с главного экрана беспроводной отладки");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.wifi_address)
+                        .hint_text("Пусто для поиска в сети"),
+                );
+                if ui.button("Подключиться по Wi‑Fi").clicked() {
+                    match wifi::optional_address(&self.wifi_address) {
+                        Ok(address) => {
+                            self.wifi_error = None;
+                            self.start_selected(Target::Wifi { id, address }, ui, runtime, vault);
+                        }
+                        Err(error) => self.wifi_error = Some(error.to_string()),
+                    }
+                }
+                if let Some(error) = &self.wifi_error {
+                    ui.label(error);
+                }
+            }
+            Some(PhoneId::Usb(id)) => {
+                if let Some(device) = self.devices.iter().find(|device| device.id() == id) {
+                    ui.label(device_title(device));
+                    if ui.button("Подключиться по USB").clicked() {
+                        self.start_selected(
+                            Target::Usb(Box::new(device.clone())),
+                            ui,
+                            runtime,
+                            vault,
+                        );
+                    }
+                } else {
+                    ui.label("Подключите телефон и обновите список Android по USB.");
+                    if ui.button("Обновить список USB").clicked() {
+                        self.scan(runtime, ui.ctx());
+                    }
+                }
+            }
+            None => {
+                ui.label("Выберите Android через «+ Добавить» или в списке подключений.");
+            }
+        }
     }
 
     fn navigation(&mut self, ui: &mut Ui) {
@@ -494,3 +614,6 @@ fn keycode(key: Key, physical: Option<Key>, modifiers: egui::Modifiers) -> Optio
         _ => return None,
     })
 }
+mod wifi;
+
+use std::collections::BTreeMap;

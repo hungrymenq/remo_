@@ -152,23 +152,29 @@ pub fn load_key(vault: &SharedVault) -> Result<PrivateKey> {
         .android_key()
         .cloned();
     if let Some(saved) = saved {
-        let der = Zeroizing::new(
-            STANDARD
-                .decode(saved.expose_secret())
-                .context("Ключ ADB повреждён")?,
-        );
-        return PrivateKey::from_pkcs8_der(&der).map_err(|_| anyhow!("Ключ ADB повреждён"));
+        return decode_key(&saved);
     }
     let key = PrivateKey::new(&mut rand::rngs::SysRng, 2048)
         .map_err(|_| anyhow!("Не удалось создать ключ ADB"))?;
     let der = key
         .to_pkcs8_der()
         .map_err(|_| anyhow!("Не удалось сохранить ключ ADB"))?;
-    vault
-        .lock()
-        .map_err(|_| anyhow!("Хранилище недоступно"))?
-        .store_android_key(STANDARD.encode(der.as_bytes()).into())?;
+    let mut vault = vault.lock().map_err(|_| anyhow!("Хранилище недоступно"))?;
+    if let Some(saved) = vault.android_key().cloned() {
+        drop(vault);
+        return decode_key(&saved);
+    }
+    vault.store_android_key(STANDARD.encode(der.as_bytes()).into())?;
     Ok(key)
+}
+
+fn decode_key(saved: &secrecy::SecretString) -> Result<PrivateKey> {
+    let der = Zeroizing::new(
+        STANDARD
+            .decode(saved.expose_secret())
+            .context("Ключ ADB повреждён")?,
+    );
+    PrivateKey::from_pkcs8_der(&der).map_err(|_| anyhow!("Ключ ADB повреждён"))
 }
 
 fn android_public_key(key: &PrivateKey) -> Result<Vec<u8>> {

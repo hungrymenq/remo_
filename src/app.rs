@@ -32,7 +32,7 @@ enum ActiveSession {
 }
 
 enum Event {
-    Vault(Result<UnlockedVault, vault::Error>),
+    Vault(Result<Box<UnlockedVault>, vault::Error>),
     Autostart(anyhow::Result<bool>),
     UpdateFound(anyhow::Result<Option<Available>>),
     UpdateInstalled(anyhow::Result<()>),
@@ -182,7 +182,7 @@ impl Desktop {
             } else {
                 UnlockedVault::open(&path, &password)
             };
-            let _ = sender.send(Event::Vault(result));
+            let _ = sender.send(Event::Vault(result.map(Box::new)));
             ctx.request_repaint();
         });
     }
@@ -220,7 +220,7 @@ impl Desktop {
                     self.login.busy = false;
                     match result {
                         Ok(vault) => {
-                            let vault = Arc::new(Mutex::new(vault));
+                            let vault = Arc::new(Mutex::new(*vault));
                             self.mcp.configure(
                                 ctx,
                                 &self.runtime,
@@ -231,7 +231,10 @@ impl Desktop {
                             #[cfg(feature = "agent")]
                             self.devices.unlock(vault.clone());
                             #[cfg(all(windows, feature = "android"))]
-                            self.android.scan(&self.runtime, ctx);
+                            {
+                                self.android.load_wifi(&vault);
+                                self.android.scan(&self.runtime, ctx);
+                            }
                             self.vault = Some(vault);
                             self.creating_vault = false;
                             tracing::info!("Хранилище разблокировано");
@@ -358,7 +361,7 @@ impl eframe::App for Desktop {
         self.mcp.update(self.settings.mcp_port);
         #[cfg(all(windows, feature = "android"))]
         {
-            self.android.update(&self.runtime, ctx);
+            self.android.update(&self.runtime, ctx, self.vault.as_ref());
             if !ctx.input(|input| input.focused) {
                 self.android.release_input();
             }

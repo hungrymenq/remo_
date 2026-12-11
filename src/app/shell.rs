@@ -11,6 +11,8 @@ pub(super) enum Dialog {
     Add,
     #[cfg(all(windows, feature = "android"))]
     Android,
+    #[cfg(all(windows, feature = "android"))]
+    AndroidWifi,
     #[cfg(feature = "agent")]
     Token,
     #[cfg(feature = "agent")]
@@ -25,6 +27,8 @@ impl Dialog {
             Self::Add => "Добавить подключение",
             #[cfg(all(windows, feature = "android"))]
             Self::Android => "Android по USB",
+            #[cfg(all(windows, feature = "android"))]
+            Self::AndroidWifi => "Android по Wi‑Fi",
             #[cfg(feature = "agent")]
             Self::Token => "Ввести токен",
             #[cfg(feature = "agent")]
@@ -40,7 +44,10 @@ impl Desktop {
         #[cfg(feature = "agent")]
         self.devices.release_input();
         #[cfg(all(windows, feature = "android"))]
-        self.android.release_input();
+        {
+            self.android.release_input();
+            self.android.clear_pairing_code();
+        }
         self.dialog = Some(dialog);
     }
 
@@ -293,6 +300,8 @@ impl Desktop {
             ui.separator();
             ui.label("Cisco OpenH264");
             ui.monospace(crate::android::DECODER_LICENSE);
+            ui.separator();
+            ui.monospace(crate::android::WIFI_LICENSES);
         });
     }
 
@@ -323,6 +332,15 @@ impl Desktop {
                             self.dialog = None;
                         }
                     }
+                    #[cfg(all(windows, feature = "android"))]
+                    Dialog::AndroidWifi => {
+                        if let Some(vault) = &self.vault
+                            && self.android.wifi_picker(ui, &self.runtime, vault)
+                        {
+                            self.select_session(ActiveSession::Android);
+                            self.dialog = None;
+                        }
+                    }
                     #[cfg(feature = "agent")]
                     Dialog::Token => {
                         if self.devices.connect_token(ui) {
@@ -338,6 +356,8 @@ impl Desktop {
         });
         if self.dialog == Some(dialog) && response.should_close() {
             self.dialog = None;
+            #[cfg(all(windows, feature = "android"))]
+            self.android.clear_pairing_code();
         }
     }
 
@@ -351,6 +371,10 @@ impl Desktop {
         if ui.button("Android по USB").clicked() {
             self.android.scan(&self.runtime, ui.ctx());
             self.open_dialog(Dialog::Android);
+        }
+        #[cfg(all(windows, feature = "android"))]
+        if ui.button("Android по Wi‑Fi").clicked() {
+            self.open_dialog(Dialog::AndroidWifi);
         }
         #[cfg(feature = "agent")]
         {

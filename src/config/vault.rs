@@ -69,6 +69,16 @@ struct Contents {
         serialize_with = "serialize_optional_secret"
     )]
     android_key: Option<SecretString>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    android_wifi: BTreeMap<String, AndroidWifi>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct AndroidWifi {
+    pub name: String,
+    pub paired_ip: std::net::IpAddr,
+    pub address: Option<std::net::SocketAddr>,
+    pub public_key: Option<[u8; 32]>,
 }
 
 fn serialize_optional_secret<S: Serializer>(
@@ -90,6 +100,31 @@ pub struct UnlockedVault {
 pub type SharedVault = Arc<Mutex<UnlockedVault>>;
 
 impl UnlockedVault {
+    #[cfg(all(windows, feature = "android"))]
+    pub fn android_wifi(&self) -> &BTreeMap<String, AndroidWifi> {
+        &self.contents.android_wifi
+    }
+
+    #[cfg(all(windows, feature = "android"))]
+    pub fn set_android_wifi(
+        &mut self,
+        id: String,
+        device: Option<AndroidWifi>,
+    ) -> Result<(), Error> {
+        let previous = match device {
+            Some(device) => self.contents.android_wifi.insert(id.clone(), device),
+            None => self.contents.android_wifi.remove(&id),
+        };
+        if let Err(error) = self.persist(true) {
+            match previous {
+                Some(device) => self.contents.android_wifi.insert(id, device),
+                None => self.contents.android_wifi.remove(&id),
+            };
+            return Err(error);
+        }
+        Ok(())
+    }
+
     #[cfg(all(windows, feature = "android"))]
     pub fn android_key(&self) -> Option<&SecretString> {
         self.contents.android_key.as_ref()

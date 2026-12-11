@@ -1,5 +1,8 @@
 mod adb;
 pub mod control;
+mod transport;
+mod video;
+pub mod wireless;
 
 use std::{
     sync::{Arc, Mutex},
@@ -8,7 +11,6 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use eframe::egui::{self, ColorImage};
-use openh264::{decoder::Decoder, formats::YUVSource};
 use tokio::{
     runtime::Handle,
     sync::{mpsc, watch},
@@ -20,13 +22,18 @@ use tokio_util::sync::CancellationToken;
 use crate::config::vault::SharedVault;
 
 pub use adb::devices;
+pub use transport::Target;
 
 pub const THIRD_PARTY_LICENSE: &str = include_str!("../../assets/scrcpy-LICENSE.txt");
 pub const DECODER_LICENSE: &str = include_str!("../../assets/openh264-LICENSE.txt");
+pub const WIFI_LICENSES: &str = concat!(
+    "libadb\n",
+    include_str!("../../assets/libadb-LICENSE.txt"),
+    "\nmdns-sd\n",
+    include_str!("../../assets/mdns-sd-LICENSE.txt"),
+);
 const SERVER: &[u8] = include_bytes!("../../assets/scrcpy-server-v3.3.4.jar");
 const VERSION: &str = "3.3.4";
-const MAX_PACKET: usize = 4 * 1024 * 1024;
-const MAX_SIZE: usize = 1280;
 const SIZE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone)]
@@ -35,6 +42,8 @@ pub enum Phase {
     Authorizing,
     Starting,
     Streaming,
+    Recovering,
+    Reconnecting,
     Ended(String),
 }
 
@@ -66,12 +75,7 @@ impl Output {
     }
 }
 
-pub fn start(
-    runtime: &Handle,
-    ctx: egui::Context,
-    device: nusb::DeviceInfo,
-    vault: SharedVault,
-) -> Session {
+pub fn start(runtime: &Handle, ctx: egui::Context, target: Target, vault: SharedVault) -> Session {
     let (status, phase) = watch::channel(Phase::Connecting);
     let frame = Arc::new(Mutex::new(None));
     let (input, commands) = mpsc::channel(64);
@@ -83,14 +87,14 @@ pub fn start(
         frame: frame.clone(),
     });
     let task = runtime.spawn(async move {
-        let result = run(device, vault, &output, commands, &stop).await;
+        let result = run(target, vault, &output, commands, &stop).await;
         let message = if stop.is_cancelled() {
             "Телефон отключён".to_owned()
         } else {
             match result {
                 Ok(()) => "Трансляция завершена".to_owned(),
                 Err(error) => {
-                    tracing::warn!(причина = %error, "Сеанс Android завершился");
+                    tracing::warn!(причина = %format_args!("{error:#}"), "Сеанс Android завершился");
                     error.to_string()
                 }
             }
@@ -107,98 +111,146 @@ pub fn start(
 }
 
 async fn run(
-    device: nusb::DeviceInfo,
+    mut target: Target,
     vault: SharedVault,
     output: &Arc<Output>,
-    commands: mpsc::Receiver<Vec<u8>>,
+    mut commands: mpsc::Receiver<Vec<u8>>,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let connect = async {
-        let key = tokio::task::spawn_blocking(move || adb::load_key(&vault))
-            .await
-            .context("Не удалось подготовить ключ Android")??;
-        adb::connect(&device, &key, || output.publish(Phase::Authorizing)).await
-    };
-    let (mut client, link) = tokio::select! {
-        result = connect => result?,
-        () = cancel.cancelled() => return Ok(()),
-    };
-    output.publish(Phase::Starting);
+    let wifi = target.wifi();
+    let mut retried = false;
+    loop {
+        let (mut client, link) = tokio::select! {
+            result = target.clone().connect(vault.clone(), output) => result?,
+            () = cancel.cancelled() => return Ok(()),
+        };
+        output.publish(Phase::Starting);
+        let session = stream_profiles(&mut client, output, &mut commands, cancel, wifi);
+        tokio::pin!(session);
+        let result = tokio::select! {
+            biased;
+            result = link => result,
+            result = &mut session => return result,
+        };
+        let was_live = matches!(
+            *output.status.borrow(),
+            Phase::Streaming | Phase::Recovering
+        );
+        if !wifi || retried || !was_live || cancel.is_cancelled() {
+            return result;
+        }
+        // Дожидаемся старого декодера перед обновлением состояния сеанса.
+        if timeout(Duration::from_secs(2), &mut session).await.is_err() {
+            return result;
+        }
+        retried = true;
+        if let Target::Wifi { address, .. } = &mut target {
+            *address = None;
+        }
+        tracing::info!("Переподключаю Android после обрыва Wi‑Fi");
+        output.publish(Phase::Reconnecting);
+        tokio::select! {
+            () = sleep(Duration::from_secs(1)) => {}
+            () = cancel.cancelled() => return Ok(()),
+        }
+    }
+}
+
+async fn stream_profiles(
+    client: &mut transport::Client,
+    output: &Arc<Output>,
+    commands: &mut mpsc::Receiver<Vec<u8>>,
+    cancel: &CancellationToken,
+    wifi: bool,
+) -> Result<()> {
+    let [initial, fallback] = video::profiles(wifi);
+    while commands.try_recv().is_ok() {}
+    let result = try_profile(client, output, commands, cancel, initial).await;
+    if cancel.is_cancelled()
+        || !result
+            .as_ref()
+            .is_err_and(|error| error.downcast_ref::<video::VideoError>().is_some())
+    {
+        return result;
+    }
+    tracing::info!("Перезапускаю видео Android с меньшим разрешением");
+    output.publish(Phase::Recovering);
+    while commands.try_recv().is_ok() {}
+    try_profile(client, output, commands, cancel, fallback).await
+}
+
+async fn try_profile(
+    client: &mut transport::Client,
+    output: &Arc<Output>,
+    commands: &mut mpsc::Receiver<Vec<u8>>,
+    cancel: &CancellationToken,
+    profile: video::Profile,
+) -> Result<()> {
     let mut random = [0; 4];
     getrandom::fill(&mut random)
         .map_err(|_| anyhow!("Не удалось создать идентификатор сеанса Android"))?;
     let id = u32::from_le_bytes(random) & 0x7fff_ffff;
     let name = format!("/data/local/tmp/remote-nexus-{id:08x}.jar");
-    let session = async {
-        let result = tokio::select! {
-            () = cancel.cancelled() => Ok(()),
-            result = mirror(&mut client, output, commands, id, &name) => result,
-        };
-        // После закрытия видео и управления scrcpy завершает сеанс. Удаляем также
-        // свой файл по точному имени, если запуск прервался до штатной очистки.
-        let _ = timeout(Duration::from_millis(1200), async {
-            if let Some(mut cleanup) = client.open(&format!("shell:rm -f {name}")).await? {
-                while cleanup.read_chunk().await?.is_some() {}
-            }
-            Ok::<(), anyhow::Error>(())
-        })
-        .await;
-        result
+    let result = tokio::select! {
+        () = cancel.cancelled() => Ok(()),
+        result = mirror(client, output, commands, id, &name, profile) => result,
     };
-    tokio::select! {
-        result = session => result,
-        result = link.run() => result,
-    }
+    // Удаляем свой файл по точному имени, если запуск прервался до штатной очистки.
+    let _ = timeout(Duration::from_millis(1200), async {
+        if let Some(mut cleanup) = client.open(&format!("shell:rm -f {name}")).await? {
+            while cleanup.read_chunk().await?.is_some() {}
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await;
+    result
 }
 
 async fn mirror(
-    client: &mut adb::Client,
+    client: &mut transport::Client,
     output: &Arc<Output>,
-    mut commands: mpsc::Receiver<Vec<u8>>,
+    commands: &mut mpsc::Receiver<Vec<u8>>,
     id: u32,
     name: &str,
+    profile: video::Profile,
 ) -> Result<()> {
     timeout(Duration::from_secs(15), upload(client, name))
         .await
         .context("Не удалось вовремя передать компонент Android")??;
     let command = format!(
-        "shell:CLASSPATH={name} app_process / com.genymobile.scrcpy.Server {VERSION} scid={id:08x} log_level=warn tunnel_forward=true audio=false video_codec=h264 max_size={MAX_SIZE} max_fps=30 video_bit_rate=4000000 control=true clipboard_autosync=false send_device_meta=false cleanup=true"
+        "shell:CLASSPATH={name} app_process / com.genymobile.scrcpy.Server {VERSION} scid={id:08x} log_level=warn tunnel_forward=true audio=false video_codec=h264 max_size={} max_fps={} video_bit_rate={} control=true clipboard_autosync=false send_device_meta=false cleanup=true",
+        profile.size, profile.fps, profile.bit_rate,
     );
     let mut shell = client
         .open(&command)
         .await?
         .context("Android не запустил компонент захвата")?;
-    let supervise = async {
-        while shell.read_chunk().await?.is_some() {}
-        bail!(
-            "Android завершил захват. Проверьте, что экран телефона разблокирован и управление через USB разрешено"
-        )
+    let address = format!("localabstract:scrcpy_{id:08x}");
+    let (video, control) = tokio::select! {
+        result = timeout(SIZE_TIMEOUT, sockets(client, &address)) => result.context("Android не открыл каналы экрана и управления")??,
+        result = supervise(&mut shell) => return result,
     };
-    let stream = async {
-        let address = format!("localabstract:scrcpy_{id:08x}");
-        let (video, mut control) = timeout(SIZE_TIMEOUT, sockets(client, &address))
-            .await
-            .context("Android не открыл каналы экрана и управления")??;
-        let (packets, input) = mpsc::channel(2);
-        let display = output.clone();
-        let decoding = tokio::task::spawn_blocking(move || decode(input, &display));
-        let read = video_packets(video, packets);
-        let write = async {
-            while let Some(bytes) = commands.recv().await {
-                control.write_all(&bytes).await?;
-            }
-            Ok(())
-        };
-        tokio::select! {
-            result = read => result,
-            result = write => result,
-            result = decoding => result.context("Декодер Android завершился")?,
-        }
+    let (packets, input) = mpsc::channel(2);
+    let (reset, resets) = mpsc::channel(1);
+    let display = output.clone();
+    let mut decoder =
+        tokio::task::spawn_blocking(move || video::decode(input, reset, &display, profile));
+    let result = tokio::select! {
+        result = &mut decoder => return result.context("Декодер Android завершился")?,
+        result = video::read(video, packets, profile) => result,
+        result = video::control(control, commands, resets, output) => result,
+        result = supervise(&mut shell) => result,
     };
-    tokio::select! { result = supervise => result, result = stream => result }
+    decoder.await.context("Декодер Android завершился")??;
+    result
 }
 
-async fn upload(client: &mut adb::Client, name: &str) -> Result<()> {
+async fn supervise(shell: &mut transport::Stream) -> Result<()> {
+    while shell.read_chunk().await?.is_some() {}
+    bail!("Android завершил захват. Проверьте, что экран разблокирован и отладка разрешена")
+}
+
+async fn upload(client: &mut transport::Client, name: &str) -> Result<()> {
     let mut sync = client
         .open("sync:")
         .await?
@@ -231,7 +283,10 @@ fn sync_record(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
     record
 }
 
-async fn sockets(client: &mut adb::Client, address: &str) -> Result<(adb::Stream, adb::Stream)> {
+async fn sockets(
+    client: &mut transport::Client,
+    address: &str,
+) -> Result<(transport::Stream, transport::Stream)> {
     let mut video = loop {
         if let Some(video) = client.open(address).await? {
             break video;
@@ -248,156 +303,9 @@ async fn sockets(client: &mut adb::Client, address: &str) -> Result<(adb::Stream
     Ok((video, control))
 }
 
-struct VideoPacket {
-    config: bool,
-    payload: Vec<u8>,
-}
-
-fn packet_size(header: &[u8; 12]) -> Result<usize> {
-    let size = u32::from_be_bytes(header[8..].try_into().unwrap()) as usize;
-    ensure!(
-        (1..=MAX_PACKET).contains(&size),
-        "Недопустимый размер кадра Android"
-    );
-    Ok(size)
-}
-
-async fn video_packets(mut video: adb::Stream, packets: mpsc::Sender<VideoPacket>) -> Result<()> {
-    let mut codec = [0; 4];
-    let mut dimensions = [0; 8];
-    timeout(SIZE_TIMEOUT, video.read_exact(&mut codec))
-        .await
-        .context("Android не начал видеопоток")??;
-    ensure!(&codec == b"h264", "Android не запустил кодировщик H.264");
-    timeout(SIZE_TIMEOUT, video.read_exact(&mut dimensions))
-        .await
-        .context("Поток Android не прислал размер экрана")??;
-    ensure!(
-        dimensions
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|value| (1..=MAX_SIZE as u32).contains(&u32::from_be_bytes(*value))),
-        "Недопустимое разрешение экрана Android"
-    );
-    loop {
-        let mut header = [0; 12];
-        video.read_exact(&mut header).await?;
-        let mut payload = vec![0; packet_size(&header)?];
-        timeout(SIZE_TIMEOUT, video.read_exact(&mut payload))
-            .await
-            .context("Прервалась передача кадра Android")??;
-        let config = header[0] & 0x80 != 0;
-        packets
-            .send(VideoPacket { config, payload })
-            .await
-            .context("Декодер Android остановлен")?;
-    }
-}
-
-fn decode(mut packets: mpsc::Receiver<VideoPacket>, output: &Output) -> Result<()> {
-    let mut decoder = Decoder::new().context("Не удалось запустить декодер H.264")?;
-    let mut rgb = Vec::new();
-    let mut config = Vec::new();
-    let mut first = true;
-    let mut errors = 0;
-    while let Some(packet) = packets.blocking_recv() {
-        if packet.config {
-            ensure!(
-                config.len() + packet.payload.len() <= MAX_PACKET,
-                "Недопустимая конфигурация видеопотока Android"
-            );
-            config.extend_from_slice(&packet.payload);
-            continue;
-        }
-        let payload = if config.is_empty() {
-            packet.payload
-        } else {
-            config.extend_from_slice(&packet.payload);
-            std::mem::take(&mut config)
-        };
-        let frame = match decoder.decode(&payload) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => continue,
-            Err(error) => {
-                errors += 1;
-                if errors >= 8 {
-                    return Err(error).context("Не удалось декодировать видеопоток Android");
-                }
-                continue;
-            }
-        };
-        errors = 0;
-        let (width, height) = frame.dimensions();
-        ensure!(
-            (1..=MAX_SIZE).contains(&width) && (1..=MAX_SIZE).contains(&height),
-            "Недопустимое разрешение кадра Android"
-        );
-        rgb.resize(width * height * 3, 0);
-        frame.write_rgb8(&mut rgb);
-        let image = ColorImage::from_rgb([width, height], &rgb);
-        if let Ok(mut latest) = output.frame.lock() {
-            *latest = Some(image);
-        }
-        if std::mem::take(&mut first) {
-            output.publish(Phase::Streaming);
-        } else {
-            output.ctx.request_repaint();
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn packet_size_is_bounded_before_allocating() {
-        let mut header = [0; 12];
-        assert!(packet_size(&header).is_err());
-        header[8..].copy_from_slice(&300u32.to_be_bytes());
-        assert_eq!(packet_size(&header).unwrap(), 300);
-        header[8..].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(packet_size(&header).is_err());
-    }
-
-    #[test]
-    fn decoder_publishes_latest_frame_after_rotation() {
-        use openh264::{
-            encoder::Encoder,
-            formats::{RgbSliceU8, YUVBuffer},
-        };
-
-        let (status, phase) = watch::channel(Phase::Starting);
-        let output = Output {
-            ctx: egui::Context::default(),
-            status,
-            frame: Arc::new(Mutex::new(None)),
-        };
-        let (tx, rx) = mpsc::channel(2);
-        for dimensions in [(64, 128), (128, 64)] {
-            let mut encoder = Encoder::new().unwrap();
-            let rgb = vec![127; dimensions.0 * dimensions.1 * 3];
-            let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb, dimensions));
-            let payload = encoder.encode(&yuv).unwrap().to_vec();
-            tx.blocking_send(VideoPacket {
-                config: false,
-                payload,
-            })
-            .unwrap();
-        }
-        drop(tx);
-        decode(rx, &output).unwrap();
-        assert!(matches!(*phase.borrow(), Phase::Streaming));
-        assert_eq!(
-            output.frame.lock().unwrap().as_ref().unwrap().resolution(),
-            [128, 64]
-        );
-        output.publish(Phase::Ended("Отключено".to_owned()));
-        output.publish(Phase::Streaming);
-        assert!(matches!(*phase.borrow(), Phase::Ended(_)));
-    }
 
     #[test]
     fn official_server_digest_matches_pinned_release() {
