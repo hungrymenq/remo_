@@ -639,6 +639,7 @@ impl Panel {
             && let Some(desktop) = &mut files.desktop
         {
             desktop.select_monitor(ui, false);
+            desktop.paste_menu(ui, false);
         }
     }
 
@@ -704,7 +705,7 @@ impl Panel {
                     if files.desktop_tab {
                         desktop.update(ui.ctx());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let compact = ui.available_width() < 420.0;
+                            let compact = ui.available_width() < 530.0;
                             let close = session_nav::icon_button(
                                 ui,
                                 Icon::Close,
@@ -726,6 +727,7 @@ impl Panel {
                             )
                             .clicked();
                             desktop.controls(ui, compact);
+                            desktop.paste_menu(ui, compact);
                             desktop.select_monitor(ui, compact);
                         });
                     }

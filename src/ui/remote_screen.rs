@@ -54,13 +54,20 @@ impl Screen {
                     displays,
                     control,
                     clipboard,
+                    clipboard_png,
                 } => {
                     self.displays = displays;
                     self.may_control = control;
                     self.clipboard = clipboard;
+                    self.input.clipboard_png = clipboard_png;
                     self.state = "Ожидаю изображение…".to_owned();
                 }
                 Notice::Status(_) => {}
+                Notice::PasteError => {
+                    self.input.paste_notice = Some(
+                        "Не удалось подготовить снимок. Выберите меньшую область (PNG до 16 МиБ).",
+                    );
+                }
                 Notice::End(text) => {
                     self.state = text;
                     done = true;
@@ -145,6 +152,32 @@ impl Screen {
                 self.disconnected();
             }
         }
+    }
+
+    pub fn paste_menu(&mut self, ui: &mut Ui, compact: bool) {
+        if !self.may_control {
+            return;
+        }
+        let source = &mut self.input.source;
+        let title = match *source {
+            PasteSource::Auto if compact => "Ctrl+V",
+            PasteSource::Auto => "Вставить",
+            PasteSource::Local => "ПК 1",
+            PasteSource::Remote => "ПК 2",
+        };
+        ui.menu_button(title, |ui| {
+            ui.strong("Источник для Ctrl+V");
+            for (mode, label) in [
+                (PasteSource::Auto, "Автоматически"),
+                (PasteSource::Local, "ПК 1 · Основной"),
+                (PasteSource::Remote, "ПК 2 · Удалённый"),
+            ] {
+                if ui.selectable_value(source, mode, label).clicked() {
+                    self.input.paste_notice = None;
+                    ui.close();
+                }
+            }
+        });
     }
 
     pub fn controls(&mut self, ui: &mut Ui, compact: bool) {
@@ -255,8 +288,26 @@ impl Screen {
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum PasteSource {
+    #[default]
+    Auto,
+    Local,
+    Remote,
+}
+
+fn clipboard_sequence() -> u32 {
+    // Читаем только номер изменения, содержимое остаётся на своём ПК.
+    unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
 #[derive(Default)]
 struct Controls {
+    source: PasteSource,
+    remote_copy: Option<u32>,
+    clipboard_png: bool,
+    encoding: std::sync::Weak<egui::ColorImage>,
+    paste_handled: bool,
     enabled: bool,
     physical: bool,
     focused: bool,
@@ -267,11 +318,61 @@ struct Controls {
 }
 
 impl Controls {
+    fn use_remote(&self, current: u32) -> bool {
+        match self.source {
+            PasteSource::Auto => self.remote_copy == Some(current),
+            PasteSource::Local => false,
+            PasteSource::Remote => true,
+        }
+    }
+
+    fn paste(&mut self, viewer: &Viewer, event: Event, clipboard: bool) -> bool {
+        self.paste_handled = true;
+        self.paste_notice = None;
+        if self.use_remote(clipboard_sequence()) {
+            return self.shortcut(viewer, VK_V);
+        }
+        let command = match event {
+            Event::Paste(text) if text.len() > MAX_PASTE => {
+                self.paste_notice = Some("Для вставки выберите не более 256 КиБ текста.");
+                return true;
+            }
+            Event::Paste(text) if !text.is_empty() => Command::Paste { text, clipboard },
+            Event::PasteImage(_) if !self.clipboard_png => {
+                self.paste_notice = Some("Для вставки снимков обновите remote-nexus на втором ПК.");
+                return true;
+            }
+            Event::PasteImage(image) => {
+                if self.encoding.strong_count() != 0 {
+                    self.paste_notice =
+                        Some("Предыдущий снимок ещё обрабатывается. Повторите вставку.");
+                    return true;
+                }
+                self.encoding = std::sync::Arc::downgrade(&image);
+                Command::EncodeImage(image)
+            }
+            _ => return true,
+        };
+        self.sync_modifiers(viewer, Modifiers::NONE) && viewer.send(command)
+    }
+
+    fn finish_paste(&mut self, viewer: &Viewer, ctrl: bool) -> bool {
+        if std::mem::take(&mut self.paste_handled)
+            || !ctrl
+            || !self.use_remote(clipboard_sequence())
+        {
+            return true;
+        }
+        self.paste_notice = None;
+        self.shortcut(viewer, VK_V)
+    }
+
     fn release(&mut self, viewer: &Viewer) {
         if self.focused || !self.keys.is_empty() || !self.buttons.is_empty() {
             viewer.send(Command::Release);
         }
         self.focused = false;
+        self.paste_handled = false;
         self.modifiers = [false; 3];
         self.keys.clear();
         self.buttons.clear();
@@ -377,6 +478,17 @@ impl Controls {
                         true
                     }
                 }
+                // При пустом буфере egui поглощает нажатие Ctrl+V и выдаёт
+                // только отпускание V. Не повторяем уже обработанную вставку.
+                Event::Key {
+                    key,
+                    physical_key,
+                    pressed: false,
+                    modifiers,
+                    ..
+                } if physical_key.unwrap_or(key) == Key::V && !self.keys.contains(&Key::V) => {
+                    self.finish_paste(viewer, modifiers.ctrl)
+                }
                 Event::Key {
                     key,
                     physical_key,
@@ -420,15 +532,19 @@ impl Controls {
                 Event::Text(text) | Event::Ime(egui::ImeEvent::Commit(text)) if !self.physical => {
                     send_text(viewer, &text)
                 }
-                Event::Paste(text) if !text.is_empty() => {
-                    self.paste_notice = (text.len() > MAX_PASTE)
-                        .then_some("Для вставки выберите не более 256 КиБ текста.");
-                    self.paste_notice.is_some()
-                        || (self.sync_modifiers(viewer, Modifiers::NONE)
-                            && viewer.send(Command::Paste { text, clipboard }))
+                Event::Paste(_) | Event::PasteImage(_) => self.paste(viewer, event, clipboard),
+                Event::Copy | Event::Cut => {
+                    self.remote_copy = Some(clipboard_sequence());
+                    self.paste_notice = None;
+                    self.shortcut(
+                        viewer,
+                        if matches!(event, Event::Copy) {
+                            VK_C
+                        } else {
+                            VK_X
+                        },
+                    )
                 }
-                Event::Copy => self.shortcut(viewer, VK_C),
-                Event::Cut => self.shortcut(viewer, VK_X),
                 _ => true,
             };
             if !keep {
@@ -585,6 +701,80 @@ fn virtual_key(key: Key) -> Option<(u16, bool)> {
 mod tests {
     use super::*;
     use crate::network::p2p_agent::desktop::Frame;
+
+    #[test]
+    fn automatic_paste_follows_the_last_copy_per_session() {
+        let mut input = Controls::default();
+        assert!(!input.use_remote(13));
+        input.remote_copy = Some(13);
+        assert!(input.use_remote(13));
+        assert!(!input.use_remote(14));
+        assert!(!Controls::default().use_remote(13));
+        input.source = PasteSource::Remote;
+        assert!(input.use_remote(14));
+        input.source = PasteSource::Local;
+        assert!(!input.use_remote(13));
+    }
+
+    #[test]
+    fn empty_local_clipboard_still_pastes_remotely_once() {
+        let (viewer, mut commands) = Viewer::for_input_test();
+        let mut input = Controls {
+            source: PasteSource::Remote,
+            ..Default::default()
+        };
+        assert!(input.finish_paste(&viewer, true));
+        assert!(input.paste(&viewer, Event::Paste("Текст".into()), true));
+        assert!(input.finish_paste(&viewer, true));
+        let mut count = 0;
+        while let Ok(command) = commands.try_recv() {
+            if matches!(
+                command,
+                Command::Key {
+                    code: VK_V,
+                    down: true,
+                    ..
+                }
+            ) {
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn remote_paste_sends_only_keys_and_local_paste_checks_capability() {
+        let (viewer, mut commands) = Viewer::for_input_test();
+        let mut input = Controls {
+            source: PasteSource::Remote,
+            ..Default::default()
+        };
+        assert!(input.paste(&viewer, Event::Paste("Старый текст".into()), true));
+        for (expected, pressed) in [(VK_CONTROL, true), (VK_V, true), (VK_V, false)] {
+            assert!(
+                matches!(commands.try_recv(), Ok(Command::Key {code, down, ..})
+                if code == expected && down == pressed)
+            );
+        }
+        assert!(commands.try_recv().is_err());
+        input.source = PasteSource::Local;
+        let image = Event::PasteImage(egui::ColorImage::filled([2, 2], Color32::RED).into());
+        assert!(input.paste(&viewer, image.clone(), true));
+        assert!(input.paste_notice.is_some());
+        assert!(commands.try_recv().is_err());
+        input.clipboard_png = true;
+        assert!(input.paste(&viewer, image, true));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Key {
+                code: VK_CONTROL,
+                down: false,
+                ..
+            })
+        ));
+        assert!(matches!(commands.try_recv(), Ok(Command::EncodeImage(_))));
+        assert!(commands.try_recv().is_err());
+    }
 
     #[test]
     fn retains_last_texture_during_pause_and_monitor_switch() {

@@ -26,6 +26,8 @@ use super::{DESKTOP_STREAM, HostEvent, HostState, lock_vault};
 const MESSAGE: u8 = 1;
 const PICTURE: u8 = 2;
 const PASTE: u8 = 3;
+const PASTE_PNG: u8 = 4;
+const MAX_PNG: usize = 16 * 1024 * 1024;
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 const MAX_MESSAGE: usize = 8192;
 pub const MAX_PASTE: usize = 256 * 1024;
@@ -45,7 +47,11 @@ pub enum Notice {
         control: bool,
         #[serde(default)]
         clipboard: bool,
+        #[serde(default)]
+        clipboard_png: bool,
     },
+    #[serde(skip)]
+    PasteError,
     Status(String),
     End(String),
 }
@@ -93,6 +99,10 @@ pub enum Command {
         text: String,
         clipboard: bool,
     },
+    #[serde(skip)]
+    EncodeImage(Arc<egui::ColorImage>),
+    #[serde(skip)]
+    PastePng(Vec<u8>),
     Release,
 }
 
@@ -115,6 +125,21 @@ pub struct Viewer {
 }
 
 impl Viewer {
+    #[cfg(test)]
+    pub(crate) fn for_input_test() -> (Self, mpsc::Receiver<Command>) {
+        let (commands, receiver) = mpsc::channel(16);
+        (
+            Self {
+                commands,
+                notices: sync::channel().1,
+                picture: Arc::new(Mutex::new(None)),
+                visible: Arc::new(AtomicBool::new(true)),
+                stop: CancellationToken::new(),
+            },
+            receiver,
+        )
+    }
+
     pub fn start(link: Connection, runtime: &tokio::runtime::Handle, ctx: egui::Context) -> Self {
         let stop = CancellationToken::new();
         let cancel = stop.clone();
@@ -185,6 +210,15 @@ async fn view(
     let send = async {
         while let Some(command) = commands.recv().await {
             match command {
+                Command::EncodeImage(image) => {
+                    match tokio::task::spawn_blocking(move || encode_png(&image)).await? {
+                        Ok(bytes) => write_packet(&mut output, PASTE_PNG, &bytes).await?,
+                        Err(_) => {
+                            let _ = notices.send(Notice::PasteError);
+                            gui.request_repaint();
+                        }
+                    }
+                }
                 Command::Paste { text, clipboard } => {
                     if clipboard {
                         write_packet(&mut output, PASTE, text.as_bytes()).await?;
@@ -247,6 +281,54 @@ async fn view(
         }
     };
     tokio::select! { result = send => result, result = receive => result }
+}
+
+fn valid_dimensions(width: u32, height: u32) -> bool {
+    (1..=8192).contains(&width)
+        && (1..=8192).contains(&height)
+        && width * height <= 16 * 1024 * 1024
+}
+
+fn encode_png(image: &egui::ColorImage) -> Result<Vec<u8>> {
+    use image::ImageEncoder;
+    let [width, height] = image.resolution();
+    ensure!(
+        valid_dimensions(width as u32, height as u32),
+        "Слишком большой снимок"
+    );
+    let rgba: Vec<u8> = image
+        .pixels()
+        .iter()
+        .flat_map(|p| p.to_srgba_unmultiplied())
+        .collect();
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes).write_image(
+        &rgba,
+        width as u32,
+        height as u32,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    ensure!(bytes.len() <= MAX_PNG, "Снимок превышает 16 МиБ");
+    Ok(bytes)
+}
+
+fn decode_png(bytes: Vec<u8>) -> Result<arboard::ImageData<'static>> {
+    let reader = || image::ImageReader::with_format(Cursor::new(&bytes), image::ImageFormat::Png);
+    let (width, height) = reader().into_dimensions()?;
+    ensure!(
+        valid_dimensions(width, height),
+        "Недопустимый размер снимка"
+    );
+    let mut decoder = reader();
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    decoder.limits(limits);
+    let rgba = decoder.decode()?.into_rgba8();
+    Ok(arboard::ImageData {
+        width: width as usize,
+        height: height as usize,
+        bytes: rgba.into_raw().into(),
+    })
 }
 
 fn decode(bytes: Vec<u8>) -> Result<Frame> {
@@ -362,6 +444,7 @@ async fn transmit(
             .collect(),
         control,
         clipboard: true,
+        clipboard_png: true,
     };
     write_json(output, &ready).await?;
 
@@ -381,7 +464,8 @@ async fn transmit(
         let mut display = 0_u16;
         let mut input_failed = false;
         loop {
-            let (kind, bytes) = packet(&mut input, MAX_PASTE).await?;
+            let (kind, bytes) =
+                packet(&mut input, if enabled { MAX_PNG } else { MAX_PASTE }).await?;
             let command = read_command(kind, bytes)?;
             let outcome = match command {
                 Command::Select(index) if usize::from(index) < screens.len() => {
@@ -405,7 +489,14 @@ async fn transmit(
                     if enabled
                         && matches!(clock.borrow().as_ref(), Some(Capture::Picture{ display: visible, .. }) if *visible == display) =>
                 {
-                    keys.apply(&screens[usize::from(display)], display, event)
+                    if let Command::PastePng(bytes) = event {
+                        match tokio::task::spawn_blocking(move || decode_png(bytes)).await? {
+                            Ok(image) => keys.paste_image(image),
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        keys.apply(&screens[usize::from(display)], display, event)
+                    }
                 }
                 _ => continue,
             };
@@ -503,6 +594,7 @@ async fn header(output: &mut SendStream, kind: u8, len: usize) -> Result<()> {
 fn read_command(kind: u8, bytes: Vec<u8>) -> Result<Command> {
     match kind {
         MESSAGE if bytes.len() <= MAX_MESSAGE => Ok(serde_json::from_slice(&bytes)?),
+        PASTE_PNG if (1..=MAX_PNG).contains(&bytes.len()) => Ok(Command::PastePng(bytes)),
         PASTE if (1..=MAX_PASTE).contains(&bytes.len()) => Ok(Command::Paste {
             text: String::from_utf8(bytes)?,
             clipboard: true,
@@ -532,6 +624,13 @@ async fn write_packet(output: &mut SendStream, kind: u8, bytes: &[u8]) -> Result
 
 async fn packet(input: &mut RecvStream, limit: usize) -> Result<(u8, Vec<u8>)> {
     let kind = AsyncReadExt::read_u8(input).await?;
+    let limit = limit.min(match kind {
+        MESSAGE => MAX_MESSAGE,
+        PASTE => MAX_PASTE,
+        PICTURE => MAX_FRAME,
+        PASTE_PNG => MAX_PNG,
+        _ => 0,
+    });
     let len = AsyncReadExt::read_u32(input).await? as usize;
     ensure!(
         len > 0 && len <= limit,
@@ -547,6 +646,26 @@ async fn packet(input: &mut RecvStream, limit: usize) -> Result<(u8, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_preserves_pixels_and_rejects_invalid_data() -> Result<()> {
+        let pixels = [255, 0, 0, 255, 0, 17, 240, 255];
+        let image = egui::ColorImage::from_rgba_unmultiplied([2, 1], &pixels);
+        let Command::PastePng(png) = read_command(PASTE_PNG, encode_png(&image)?)? else {
+            bail!("Ожидался снимок");
+        };
+        let result = decode_png(png)?;
+        assert_eq!((result.width, result.height), (2, 1));
+        assert_eq!(&*result.bytes, &pixels);
+        assert!(decode_png(vec![1, 2, 3]).is_err());
+        assert!(read_command(PASTE_PNG, vec![]).is_err());
+        assert!(read_command(PASTE_PNG, vec![0; MAX_PNG + 1]).is_err());
+        assert!(valid_dimensions(3840, 2160));
+        assert!(!valid_dimensions(8192, 4096));
+        assert!(!valid_dimensions(8193, 1));
+        assert!(!valid_dimensions(1, 0));
+        Ok(())
+    }
 
     #[test]
     fn clipboard_packets_preserve_multiline_utf8_and_enforce_limits() -> Result<()> {
@@ -573,6 +692,7 @@ mod tests {
             Notice::Ready {
                 control: true,
                 clipboard: false,
+                clipboard_png: false,
                 ..
             }
         ));

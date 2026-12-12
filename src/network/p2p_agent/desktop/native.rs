@@ -385,6 +385,13 @@ impl Input {
         Ok(())
     }
 
+    pub(super) fn paste_image(&self, image: arboard::ImageData<'_>) -> Result<()> {
+        arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.set().exclude_from_monitoring().image(image))
+            .context("Не удалось записать снимок в буфер второго компьютера")?;
+        self.press_paste()
+    }
+
     fn paste(&self, text: &str) -> Result<()> {
         arboard::Clipboard::new()
             .and_then(|mut clipboard| {
@@ -394,6 +401,10 @@ impl Input {
                     .text(windows_lines(text))
             })
             .context("Не удалось записать текст в буфер второго компьютера")?;
+        self.press_paste()
+    }
+
+    fn press_paste(&self) -> Result<()> {
         let result = self.without_modifiers([
             key(VK_CONTROL, 0, false, true, false),
             key(VK_V, 0, false, true, false),
