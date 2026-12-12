@@ -7,6 +7,14 @@ use zeroize::Zeroize;
 
 use crate::{android::wireless, config::vault::SharedVault};
 
+pub fn field(ui: &mut Ui, edit: egui::TextEdit<'_>) {
+    let width = ui.available_width().min(580.0);
+    ui.add_sized(
+        [width, 36.0],
+        edit.font(egui::TextStyle::Body).desired_width(width),
+    );
+}
+
 #[derive(Default)]
 pub struct Form {
     pairing_address: String,
@@ -44,18 +52,21 @@ impl Form {
         ui.label("На телефоне откройте «Для разработчиков → Беспроводная отладка → Сопряжение по коду». Телефон и ПК должны быть в одной сети.");
         ui.add_enabled_ui(self.pending.is_none(), |ui| {
             ui.label("Адрес и порт из окна с кодом");
-            ui.add(
+            field(
+                ui,
                 egui::TextEdit::singleline(&mut self.pairing_address)
                     .hint_text("192.168.1.12:45678"),
             );
             ui.label("Код сопряжения");
-            ui.add(
+            field(
+                ui,
                 egui::TextEdit::singleline(&mut self.code)
                     .password(true)
                     .char_limit(6),
             );
             ui.label("Адрес с главного экрана беспроводной отладки");
-            ui.add(
+            field(
+                ui,
                 egui::TextEdit::singleline(&mut self.session_address)
                     .hint_text("Пусто для поиска в сети"),
             );

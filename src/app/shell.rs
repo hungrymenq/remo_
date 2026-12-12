@@ -325,7 +325,12 @@ impl Desktop {
     pub(super) fn modal(&mut self, ctx: &Context) {
         let Some(dialog) = self.dialog else { return };
         let response = egui::Modal::new(egui::Id::unique(dialog.title())).show(ctx, |ui| {
-            ui.set_width(460.0_f32.min(ctx.content_rect().width() - 60.0));
+            let width: f32 = match dialog {
+                #[cfg(all(windows, feature = "android"))]
+                Dialog::AndroidWifi => 580.0,
+                _ => 460.0,
+            };
+            ui.set_width(width.min(ctx.content_rect().width() - 60.0));
             ui.horizontal(|ui| {
                 ui.heading(dialog.title());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

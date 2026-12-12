@@ -44,6 +44,7 @@ pub struct Panel {
     texture: Option<TextureHandle>,
     view_aspect: Option<f32>,
     control: bool,
+    terminal_input: bool,
     touch: Option<Point>,
     input_error: Option<&'static str>,
 }
@@ -258,6 +259,7 @@ impl Panel {
         self.texture = None;
         self.view_aspect = None;
         self.control = false;
+        self.terminal_input = false;
         self.input_error = None;
         self.phase = Some(Phase::Connecting);
         if let Some(id) = &self.selected {
@@ -311,7 +313,7 @@ impl Panel {
         let live = viewing && matches!(self.phase, Some(Phase::Streaming));
         let toggle = !fullscreen
             && session_nav::toolbar(ui, |ui| {
-                let compact = ui.available_width() < 640.0;
+                let compact = ui.available_width() < 800.0;
                 ui.strong(if compact {
                     "Экран"
                 } else {
@@ -333,7 +335,7 @@ impl Panel {
                     }
                     ui.add_enabled_ui(live && self.control, |ui| {
                         if compact {
-                            ui.menu_button("Кнопки Android", |ui| self.navigation(ui));
+                            ui.menu_button("Кнопки", |ui| self.navigation(ui));
                         } else {
                             self.navigation(ui);
                         }
@@ -395,7 +397,8 @@ impl Panel {
                 };
                 ui.label(&device.name);
                 ui.label("Адрес с главного экрана беспроводной отладки");
-                ui.add(
+                wifi::field(
+                    ui,
                     egui::TextEdit::singleline(&mut self.wifi_address)
                         .hint_text("Пусто для поиска в сети"),
                 );
@@ -442,6 +445,8 @@ impl Panel {
                 self.send(control::key(code, 0, 0));
             }
         }
+        ui.checkbox(&mut self.terminal_input, "Терминал")
+            .on_hover_text("Вводить текст через буфер обмена телефона. Используйте при дублировании букв. Буфер телефона заменяется при вводе.");
     }
 
     pub fn display_controls(&self, ui: &mut Ui) {
@@ -524,7 +529,7 @@ impl Panel {
         let mut bytes = Vec::new();
         let events = ui.input(|input| input.events.clone());
         let has_paste = events.iter().any(|event| matches!(event, Event::Paste(_)));
-        for event in events {
+        for event in normalize_text_events(events) {
             match event {
                 Event::PointerButton {
                     pos,
@@ -574,7 +579,13 @@ impl Panel {
                 Event::Text(ref value) | Event::Ime(egui::ImeEvent::Commit(ref value))
                     if hit.has_focus() =>
                 {
-                    bytes.extend(control::text(value, false))
+                    bytes.extend(control::text(value, self.terminal_input))
+                }
+                Event::Copy if hit.has_focus() && self.terminal_input => {
+                    bytes.extend(control::key(31, 0, 1 << 12))
+                }
+                Event::Cut if hit.has_focus() && self.terminal_input => {
+                    bytes.extend(control::key(52, 0, 1 << 12))
                 }
                 Event::Paste(ref value) if hit.has_focus() => {
                     bytes.extend(control::text(value, true))
@@ -605,6 +616,24 @@ impl Panel {
         }
         self.send(bytes);
     }
+}
+
+fn normalize_text_events(events: Vec<Event>) -> impl Iterator<Item = Event> {
+    // Один ввод может прийти как подтверждение IME и обычный текст.
+    // Сохраняем реальные повторы, включая две одинаковые буквы подряд.
+    let mut events = events.into_iter().peekable();
+    let mut after_press = false;
+    std::iter::from_fn(move || {
+        let event = events.next()?;
+        events.next_if(|next| match (&event, next) {
+            (Event::Text(a), Event::Text(b)) if after_press => a == b,
+            (Event::Ime(egui::ImeEvent::Commit(a)), Event::Text(b))
+            | (Event::Text(a), Event::Ime(egui::ImeEvent::Commit(b))) => a == b,
+            _ => false,
+        });
+        after_press = matches!(event, Event::Key { pressed: true, .. });
+        Some(event)
+    })
 }
 
 fn view_aspect(previous: Option<f32>, [width, height]: [usize; 2]) -> f32 {
@@ -664,6 +693,48 @@ fn keycode(key: Key, physical: Option<Key>, modifiers: egui::Modifiers) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printable_keys_emit_text_once_per_press() {
+        for (key, value) in [(Key::A, "a"), (Key::Num1, "1"), (Key::Z, "я")] {
+            let press = Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let text = Event::Text(value.into());
+            let input = vec![
+                press.clone(),
+                text.clone(),
+                text.clone(),
+                press.clone(),
+                text.clone(),
+            ];
+            assert_eq!(
+                normalize_text_events(input).collect::<Vec<_>>(),
+                [press.clone(), text.clone(), press, text]
+            );
+            assert_eq!(keycode(key, Some(key), egui::Modifiers::NONE), None);
+        }
+    }
+
+    #[test]
+    fn one_ime_commit_keeps_intentional_repeats() {
+        let text = Event::Text("я".into());
+        let commit = Event::Ime(egui::ImeEvent::Commit("я".into()));
+        let events = vec![text.clone(), commit.clone(), text.clone()];
+        assert_eq!(
+            normalize_text_events(events).collect::<Vec<_>>(),
+            [text.clone(), text.clone()]
+        );
+        let events = vec![commit.clone(), text.clone(), text.clone()];
+        assert_eq!(
+            normalize_text_events(events).collect::<Vec<_>>(),
+            [commit, text]
+        );
+    }
 
     #[test]
     fn fallback_resolution_keeps_the_same_rect_and_rotation_refits() {
