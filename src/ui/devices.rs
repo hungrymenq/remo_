@@ -703,7 +703,7 @@ impl Panel {
                         desktop.hide();
                     }
                     if files.desktop_tab {
-                        desktop.update(ui.ctx());
+                        desktop.update(ui.ctx(), self.settings.desktop_quality);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let compact = ui.available_width() < 530.0;
                             let close = session_nav::icon_button(
@@ -746,7 +746,7 @@ impl Panel {
             && let Some(desktop) = &mut files.desktop
         {
             if fullscreen {
-                desktop.update(ui.ctx());
+                desktop.update(ui.ctx(), self.settings.desktop_quality);
             }
             desktop.show(ui, &files.link, &self.runtime, input_blocked);
             return toggle_fullscreen;
@@ -943,6 +943,8 @@ impl Panel {
             &mut proposed.device_reconnect,
             "Подключаться к последнему устройству после входа",
         );
+        #[cfg(all(windows, feature = "remote-screen"))]
+        desktop_quality_buttons(ui, &mut proposed.desktop_quality);
         ui.horizontal(|ui| {
             ui.label("Порт UDP");
             ui.add(
@@ -1055,6 +1057,23 @@ impl Panel {
         vault.update_devices(edit)?;
         Ok(())
     }
+}
+
+#[cfg(all(windows, feature = "remote-screen"))]
+fn desktop_quality_buttons(ui: &mut Ui, mode: &mut crate::config::DesktopQuality) {
+    use crate::config::DesktopQuality::{Balanced, Economy, Sharp};
+
+    ui.label("Качество удалённого экрана");
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(mode, Sharp, "Чёткий");
+        ui.selectable_value(mode, Balanced, "Баланс");
+        ui.selectable_value(mode, Economy, "Экономия трафика");
+    });
+    ui.small(match *mode {
+        Sharp => "Для мелкого текста и кода. При слабой связи снижается частота кадров.",
+        Balanced => "Разрешение и частота кадров подстраиваются под скорость соединения.",
+        Economy => "Для медленной сети. Меньше трафика, ниже детализация.",
+    });
 }
 
 fn mode_buttons(ui: &mut Ui, mode: &mut StartMode) {

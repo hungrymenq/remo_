@@ -1,11 +1,17 @@
 mod adb;
+pub(crate) mod bridge;
 pub mod control;
+pub(crate) mod exchange;
+mod forward;
 mod transport;
 mod video;
 pub mod wireless;
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -48,6 +54,9 @@ pub enum Phase {
 }
 
 pub struct Session {
+    agent: mpsc::Sender<bridge::Job>,
+    mcp_text: mpsc::Sender<bridge::TextJob>,
+    visible: Arc<AtomicBool>,
     pub phase: watch::Receiver<Phase>,
     pub frame: Arc<Mutex<Option<ColorImage>>>,
     pub input: mpsc::Sender<Vec<u8>>,
@@ -56,12 +65,21 @@ pub struct Session {
     pub task: JoinHandle<()>,
 }
 
+impl Session {
+    pub fn set_visible(&self, visible: bool) {
+        self.visible.store(visible, Ordering::Relaxed);
+    }
+}
+
 struct Commands {
+    jobs: mpsc::Receiver<bridge::Job>,
+    mcp_text: mpsc::Receiver<bridge::TextJob>,
     input: mpsc::Receiver<Vec<u8>>,
     display_power: watch::Receiver<Option<bool>>,
 }
 
 struct Output {
+    visible: Arc<AtomicBool>,
     ctx: egui::Context,
     status: watch::Sender<Phase>,
     frame: Arc<Mutex<Option<ColorImage>>>,
@@ -81,12 +99,19 @@ impl Output {
     }
 }
 
-pub fn start(runtime: &Handle, ctx: egui::Context, target: Target, vault: SharedVault) -> Session {
+fn start_with<T>(
+    ctx: egui::Context,
+    spawn: impl FnOnce(Commands, Arc<Output>, CancellationToken) -> (JoinHandle<()>, T),
+) -> (Session, T) {
     let (status, phase) = watch::channel(Phase::Connecting);
     let frame = Arc::new(Mutex::new(None));
     let (input, input_rx) = mpsc::channel(64);
+    let (agent, jobs) = mpsc::channel(2);
+    let (mcp_text, text_rx) = mpsc::channel(1);
     let (display_power, display_power_rx) = watch::channel(None);
     let commands = Commands {
+        jobs,
+        mcp_text: text_rx,
         input: input_rx,
         display_power: display_power_rx,
     };
@@ -96,30 +121,56 @@ pub fn start(runtime: &Handle, ctx: egui::Context, target: Target, vault: Shared
         ctx,
         status,
         frame: frame.clone(),
+        visible: Arc::new(AtomicBool::new(false)),
     });
-    let task = runtime.spawn(async move {
-        let result = run(target, vault, &output, commands, &stop).await;
-        let message = if stop.is_cancelled() {
-            "Телефон отключён".to_owned()
-        } else {
-            match result {
-                Ok(()) => "Трансляция завершена".to_owned(),
-                Err(error) => {
-                    tracing::warn!(причина = %format_args!("{error:#}"), "Сеанс Android завершился");
-                    error.to_string()
-                }
-            }
-        };
-        output.publish(Phase::Ended(message));
-    });
-    Session {
+    let visible = output.visible.clone();
+    let (task, result) = spawn(commands, output, stop);
+    let session = Session {
+        agent,
+        mcp_text,
         phase,
         frame,
         input,
         display_power,
         cancel,
+        visible,
         task,
-    }
+    };
+    (session, result)
+}
+
+pub fn start(runtime: &Handle, ctx: egui::Context, target: Target, vault: SharedVault) -> Session {
+    let (session, ()) = start_with(ctx, |commands, output, stop| {
+        let task = runtime.spawn(async move {
+            let result = run(target, vault, &output, commands, &stop).await;
+            let message = if stop.is_cancelled() {
+                "Телефон отключён".to_owned()
+            } else {
+                match result {
+                    Ok(()) => "Трансляция завершена".to_owned(),
+                    Err(error) => {
+                        tracing::warn!(причина = %format_args!("{error:#}"), "Сеанс Android завершился");
+                        error.to_string()
+                    }
+                }
+            };
+            output.publish(Phase::Ended(message));
+        });
+        (task, ())
+    });
+    session
+}
+
+#[cfg(test)]
+pub(crate) fn test_session() -> (Session, mpsc::Receiver<Vec<u8>>) {
+    start_with(egui::Context::default(), |commands, output, stop| {
+        output.publish(Phase::Streaming);
+        let task = tokio::spawn(async move {
+            stop.cancelled().await;
+            output.publish(Phase::Ended("Отключён".to_owned()));
+        });
+        (task, commands.input)
+    })
 }
 
 async fn run(
@@ -178,6 +229,8 @@ async fn stream_profiles(
     let mut previous = None;
     for profile in video::profiles(wifi) {
         while commands.input.try_recv().is_ok() {}
+        while commands.mcp_text.try_recv().is_ok() {}
+        while commands.jobs.try_recv().is_ok() {}
         let error = match try_profile(client, output, commands, cancel, profile).await {
             Ok(()) => return Ok(()),
             Err(error) => error,
@@ -270,7 +323,8 @@ async fn mirror(
     let result = tokio::select! {
         result = &mut decoder => return result.context("Декодер Android завершился")?,
         result = video::read(video, packets, profile) => result,
-        result = video::control(control, commands, resets, output) => result,
+        result = video::control(control, &mut commands.input, &mut commands.mcp_text, &mut commands.display_power, resets, output) => result,
+        () = bridge::serve(client, &mut commands.jobs, &output.status) => return Ok(()),
         result = supervise(&mut shell) => result,
     };
     decoder.await.context("Декодер Android завершился")??;
@@ -371,6 +425,25 @@ async fn sockets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sessions_do_not_share_frames_input_or_cancellation() {
+        let (first, mut first_input) = test_session();
+        let (second, mut second_input) = test_session();
+        first.set_visible(true);
+        assert!(!second.visible.load(Ordering::Relaxed));
+        first.input.try_send(vec![1]).unwrap();
+        second.input.try_send(vec![2]).unwrap();
+        assert_eq!(first_input.recv().await, Some(vec![1]));
+        assert_eq!(second_input.recv().await, Some(vec![2]));
+        assert!(!Arc::ptr_eq(&first.frame, &second.frame));
+        first.cancel.cancel();
+        first.task.await.unwrap();
+        assert!(!second.cancel.is_cancelled());
+        assert!(matches!(*second.phase.borrow(), Phase::Streaming));
+        second.cancel.cancel();
+        second.task.await.unwrap();
+    }
 
     #[test]
     fn chooses_a_listed_software_avc_encoder() {

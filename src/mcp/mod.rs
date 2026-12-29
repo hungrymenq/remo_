@@ -1,3 +1,5 @@
+#[cfg(all(windows, feature = "android"))]
+mod android;
 mod files;
 mod transport;
 
@@ -36,6 +38,8 @@ pub type Statuses = Arc<RwLock<BTreeMap<String, Status>>>;
 
 #[derive(Clone)]
 pub struct Access {
+    #[cfg(all(windows, feature = "android"))]
+    android: Option<crate::android::bridge::Registry>,
     paths: Paths,
     vault: Vault,
     statuses: Statuses,
@@ -45,11 +49,19 @@ pub struct Access {
 impl Access {
     pub fn new(paths: Paths, vault: Vault, statuses: Statuses) -> Self {
         Self {
+            #[cfg(all(windows, feature = "android"))]
+            android: None,
             paths,
             vault,
             statuses,
             limit: Arc::new(Semaphore::new(4)),
         }
+    }
+
+    #[cfg(all(windows, feature = "android"))]
+    pub fn with_android(mut self, registry: crate::android::bridge::Registry) -> Self {
+        self.android = Some(registry);
+        self
     }
 
     async fn hosts(&self) -> Result<Vec<Host>> {
@@ -301,7 +313,7 @@ struct Server {
     access: Access,
 }
 
-#[tool_router]
+#[tool_router(router = ssh_tools)]
 impl Server {
     #[tool(description = "Показать сохранённые хосты или найти хост по идентификатору.")]
     async fn list_hosts(&self, Parameters(args): Parameters<HostFilter>) -> CallToolResult {
@@ -377,6 +389,13 @@ impl Server {
 }
 
 impl Server {
+    fn tool_router() -> rmcp::handler::server::router::tool::ToolRouter<Self> {
+        let tools = Self::ssh_tools();
+        #[cfg(all(windows, feature = "android"))]
+        let tools = tools + Self::android_tools();
+        tools
+    }
+
     async fn run(
         &self,
         name: &'static str,

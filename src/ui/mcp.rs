@@ -12,6 +12,8 @@ use crate::{
 
 #[derive(Default)]
 pub struct Panel {
+    #[cfg(all(windows, feature = "android"))]
+    pub android: crate::android::bridge::Registry,
     pub statuses: Statuses,
     server: Option<Running>,
     token: Option<SecretString>,
@@ -57,6 +59,8 @@ impl Panel {
             }
         };
         let access = Access::new(paths.clone(), vault.clone(), self.statuses.clone());
+        #[cfg(all(windows, feature = "android"))]
+        let access = access.with_android(self.android.clone());
         let (sender, events) = mpsc::channel();
         let stop = CancellationToken::new();
         let cancel = stop.clone();
@@ -92,6 +96,8 @@ impl Panel {
     }
 
     pub fn stop(&mut self) -> Option<JoinHandle<()>> {
+        #[cfg(all(windows, feature = "android"))]
+        self.android.clear();
         self.listening = false;
         let server = self.server.take()?;
         server.stop.cancel();

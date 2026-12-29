@@ -1,4 +1,5 @@
 mod native;
+pub(crate) use native::{clipboard_sequence, write_copy};
 
 use std::{
     io::Cursor,
@@ -22,13 +23,17 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{DESKTOP_STREAM, HostEvent, HostState, lock_vault};
+use crate::config::DesktopQuality;
 
 const MESSAGE: u8 = 1;
 const PICTURE: u8 = 2;
 const PASTE: u8 = 3;
 const PASTE_PNG: u8 = 4;
+const COPIED: u8 = 5;
+const ID_SIZE: usize = size_of::<u64>();
 const MAX_PNG: usize = 16 * 1024 * 1024;
-const MAX_FRAME: usize = 4 * 1024 * 1024;
+const LEGACY_FRAME: usize = 4 * 1024 * 1024;
+const MAX_FRAME: usize = 12 * 1024 * 1024;
 const MAX_MESSAGE: usize = 8192;
 pub const MAX_PASTE: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(8);
@@ -49,7 +54,13 @@ pub enum Notice {
         clipboard: bool,
         #[serde(default)]
         clipboard_png: bool,
+        #[serde(default)]
+        copy_text: bool,
+        #[serde(default)]
+        quality_profiles: bool,
     },
+    #[serde(skip)]
+    Copied(u64, String),
     #[serde(skip)]
     PasteError,
     Status(String),
@@ -67,6 +78,11 @@ pub enum Button {
 
 #[derive(Serialize, Deserialize)]
 pub enum Command {
+    Quality(DesktopQuality),
+    Copy {
+        request: u64,
+        cut: bool,
+    },
     Select(u16),
     Control(bool),
     Move {
@@ -270,6 +286,14 @@ async fn view(
                         continue;
                     }
                 },
+                COPIED => {
+                    let (request, text) = copied_text(&bytes)?;
+                    if visible.load(Ordering::Relaxed) {
+                        let _ = notices.send(Notice::Copied(request, text.to_owned()));
+                        gui.request_repaint();
+                    }
+                    continue;
+                }
                 _ => bail!("Неизвестное сообщение рабочего стола"),
             };
             if let Ok(mut latest) = picture.lock() {
@@ -281,6 +305,56 @@ async fn view(
         }
     };
     tokio::select! { result = send => result, result = receive => result }
+}
+
+pub(crate) fn text_hash(text: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.replace("\r\n", "\n").as_bytes()).into()
+}
+
+fn copied_text(bytes: &[u8]) -> Result<(u64, &str)> {
+    ensure!(
+        (ID_SIZE + 1..=ID_SIZE + MAX_PASTE).contains(&bytes.len()),
+        "Недопустимый размер копии"
+    );
+    let (id, text) = bytes.split_at(ID_SIZE);
+    let text = std::str::from_utf8(text)?;
+    ensure!(!text.contains('\0'), "Некорректный текст буфера");
+    Ok((u64::from_be_bytes(id.try_into()?), text))
+}
+
+#[derive(Clone, Copy)]
+struct CopyRequest {
+    id: u64,
+    after: u32,
+    last_write: Option<(u32, [u8; 32])>,
+}
+
+async fn read_copies(
+    mut requests: watch::Receiver<Option<CopyRequest>>,
+    replies: watch::Sender<Option<Vec<u8>>>,
+) {
+    while requests.changed().await.is_ok() {
+        let Some(request) = *requests.borrow_and_update() else {
+            continue;
+        };
+        let Ok(Some((sequence, text))) = tokio::task::spawn_blocking(move || {
+            let text = native::read_copy(request.after)?;
+            Some((clipboard_sequence(), text))
+        })
+        .await
+        else {
+            continue;
+        };
+        if !matches!(requests.has_changed(), Ok(false))
+            || request.last_write == Some((sequence, text_hash(&text)))
+        {
+            continue;
+        }
+        let mut packet = request.id.to_be_bytes().to_vec();
+        packet.extend_from_slice(text.as_bytes());
+        replies.send_replace(Some(packet));
+    }
 }
 
 fn valid_dimensions(width: u32, height: u32) -> bool {
@@ -334,12 +408,18 @@ fn decode_png(bytes: Vec<u8>) -> Result<arboard::ImageData<'static>> {
 fn decode(bytes: Vec<u8>) -> Result<Frame> {
     ensure!(bytes.len() > 2, "Кадр рабочего стола повреждён");
     let display = u16::from_be_bytes([bytes[0], bytes[1]]);
-    let mut reader =
-        image::ImageReader::with_format(Cursor::new(&bytes[2..]), image::ImageFormat::Jpeg);
+    let jpeg =
+        || image::ImageReader::with_format(Cursor::new(&bytes[2..]), image::ImageFormat::Jpeg);
+    let (width, height) = jpeg().into_dimensions()?;
+    ensure!(
+        width <= 3840 && height <= 3840 && width * height <= 9_000_000,
+        "Кадр превышает размер 4K"
+    );
+    let mut reader = jpeg();
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(1920);
-    limits.max_image_height = Some(1920);
-    limits.max_alloc = Some(32 * 1024 * 1024);
+    limits.max_image_width = Some(3840);
+    limits.max_image_height = Some(3840);
+    limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
     let rgb = reader.decode()?.into_rgb8();
     let size = [rgb.width() as usize, rgb.height() as usize];
@@ -409,25 +489,30 @@ pub(super) struct Quality {
     pub side: u32,
     pub fps: u8,
     pub jpeg: u8,
+    pub max_bytes: usize,
 }
 
-const QUALITY: [Quality; 3] = [
+fn profile(mode: Option<DesktopQuality>, level: usize) -> Quality {
+    // До согласования сохраняем пределы декодера прежних версий.
+    let levels = match mode {
+        None => [(800, 10, 55), (1280, 18, 65), (1920, 24, 75)],
+        Some(DesktopQuality::Economy) => [(800, 6, 58), (1024, 10, 66), (1280, 14, 72)],
+        Some(DesktopQuality::Balanced) => [(1600, 10, 80), (1920, 18, 86), (2560, 24, 88)],
+        Some(DesktopQuality::Sharp) => [(3840, 5, 90), (3840, 12, 93), (3840, 20, 95)],
+    };
+    let (side, fps, jpeg) = levels[level.min(2)];
+    let limit = if mode.is_some() {
+        MAX_FRAME
+    } else {
+        LEGACY_FRAME
+    };
     Quality {
-        side: 800,
-        fps: 10,
-        jpeg: 55,
-    },
-    Quality {
-        side: 1280,
-        fps: 18,
-        jpeg: 65,
-    },
-    Quality {
-        side: 1920,
-        fps: 24,
-        jpeg: 75,
-    },
-];
+        side,
+        fps,
+        jpeg,
+        max_bytes: limit - 2,
+    }
+}
 
 async fn transmit(
     mut input: RecvStream,
@@ -445,11 +530,14 @@ async fn transmit(
         control,
         clipboard: true,
         clipboard_png: true,
+        copy_text: control,
+        quality_profiles: true,
     };
     write_json(output, &ready).await?;
 
     let (selection, selected) = watch::channel(0_u16);
-    let (quality, target_quality) = watch::channel(QUALITY[1]);
+    let (quality, target_quality) = watch::channel(profile(None, 1));
+    let (profiles, mut changes) = watch::channel(None);
     let (latest, mut frames) = watch::channel(None::<Capture>);
     let source = screens.clone();
     let clock = frames.clone();
@@ -459,7 +547,11 @@ async fn transmit(
     });
 
     let mut keys = native::Input::default();
+    let (requests, pending) = watch::channel(None::<CopyRequest>);
+    let (responses, mut replies) = watch::channel(None::<Vec<u8>>);
+    let current = requests.subscribe();
     let receive = async {
+        let mut last_write = None;
         let mut enabled = false;
         let mut display = 0_u16;
         let mut input_failed = false;
@@ -468,7 +560,18 @@ async fn transmit(
                 packet(&mut input, if enabled { MAX_PNG } else { MAX_PASTE }).await?;
             let command = read_command(kind, bytes)?;
             let outcome = match command {
+                Command::Quality(mode) => {
+                    profiles.send_if_modified(|current| {
+                        if *current == Some(mode) {
+                            return false;
+                        }
+                        *current = Some(mode);
+                        true
+                    });
+                    continue;
+                }
                 Command::Select(index) if usize::from(index) < screens.len() => {
+                    requests.send_replace(None);
                     keys.release();
                     display = index;
                     selection.send_replace(index);
@@ -477,6 +580,7 @@ async fn transmit(
                 Command::Control(on) => {
                     enabled = on && control;
                     if !enabled {
+                        requests.send_replace(None);
                         keys.release();
                     }
                     continue;
@@ -489,13 +593,33 @@ async fn transmit(
                     if enabled
                         && matches!(clock.borrow().as_ref(), Some(Capture::Picture{ display: visible, .. }) if *visible == display) =>
                 {
-                    if let Command::PastePng(bytes) = event {
-                        match tokio::task::spawn_blocking(move || decode_png(bytes)).await? {
-                            Ok(image) => keys.paste_image(image),
-                            Err(error) => Err(error),
+                    match event {
+                        Command::Copy { request, cut } => {
+                            let after = clipboard_sequence();
+                            keys.copy(cut).map(|()| {
+                                requests.send_replace(Some(CopyRequest {
+                                    id: request,
+                                    after,
+                                    last_write,
+                                }));
+                            })
                         }
-                    } else {
-                        keys.apply(&screens[usize::from(display)], display, event)
+                        Command::PastePng(bytes) => {
+                            requests.send_replace(None);
+                            match tokio::task::spawn_blocking(move || decode_png(bytes)).await? {
+                                Ok(image) => keys.paste_image(image),
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Command::Paste { ref text, .. } => {
+                            requests.send_replace(None);
+                            let hash = text_hash(text);
+                            keys.apply(&screens[usize::from(display)], display, event)
+                                .map(|()| {
+                                    last_write = Some((clipboard_sequence(), hash));
+                                })
+                        }
+                        event => keys.apply(&screens[usize::from(display)], display, event),
                     }
                 }
                 _ => continue,
@@ -512,10 +636,32 @@ async fn transmit(
         }
     };
     let send = async {
+        let mut mode = None;
         let mut level = 1_usize;
         let mut quick = 0;
         let mut slow = 0;
-        while frames.changed().await.is_ok() {
+        loop {
+            tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() { break }
+                    mode = *changes.borrow_and_update();
+                    level = 1;
+                    slow = 0;
+                    quick = 0;
+                    quality.send_replace(profile(mode, level));
+                    continue;
+                }
+                changed = frames.changed() => if changed.is_err() { break },
+                changed = replies.changed() => {
+                    if changed.is_err() { break }
+                    let Some(bytes) = replies.borrow_and_update().clone() else { continue };
+                    if current.borrow().is_some_and(|copy| bytes.starts_with(&copy.id.to_be_bytes()))
+                        && matches!(*frames.borrow(), Some(Capture::Picture { .. })) {
+                        write_packet(output, COPIED, &bytes).await?;
+                    }
+                    continue;
+                }
+            }
             let frame = frames.borrow_and_update().clone();
             match frame {
                 Some(Capture::Picture { display, jpeg }) => {
@@ -542,7 +688,7 @@ async fn transmit(
                         slow = 0;
                         quick += 1;
                         if quick == 90 {
-                            level = (level + 1).min(QUALITY.len() - 1);
+                            level = (level + 1).min(2);
                             quick = 0;
                         }
                     } else {
@@ -550,7 +696,7 @@ async fn transmit(
                         quick = 0;
                     }
                     quality.send_if_modified(|current| {
-                        let target = QUALITY[level];
+                        let target = profile(mode, level);
                         if *current == target {
                             false
                         } else {
@@ -575,6 +721,7 @@ async fn transmit(
         biased;
         _ = stop.cancelled() => Ok(()),
         _ = link.closed() => Ok(()),
+        _ = read_copies(pending, responses) => Ok(()),
         result = &mut capture => result.context("Захват экрана прерван")?,
         result = receive => result,
         result = send => result,
@@ -584,8 +731,22 @@ async fn transmit(
     result
 }
 
+fn packet_limit(kind: u8) -> usize {
+    match kind {
+        MESSAGE => MAX_MESSAGE,
+        PASTE => MAX_PASTE,
+        PICTURE => MAX_FRAME,
+        PASTE_PNG => MAX_PNG,
+        COPIED => MAX_PASTE + ID_SIZE,
+        _ => 0,
+    }
+}
+
 async fn header(output: &mut SendStream, kind: u8, len: usize) -> Result<()> {
-    ensure!(len <= MAX_FRAME, "Кадр рабочего стола слишком велик");
+    ensure!(
+        len <= packet_limit(kind),
+        "Пакет рабочего стола слишком велик"
+    );
     AsyncWriteExt::write_u8(output, kind).await?;
     AsyncWriteExt::write_u32(output, len as u32).await?;
     Ok(())
@@ -624,13 +785,7 @@ async fn write_packet(output: &mut SendStream, kind: u8, bytes: &[u8]) -> Result
 
 async fn packet(input: &mut RecvStream, limit: usize) -> Result<(u8, Vec<u8>)> {
     let kind = AsyncReadExt::read_u8(input).await?;
-    let limit = limit.min(match kind {
-        MESSAGE => MAX_MESSAGE,
-        PASTE => MAX_PASTE,
-        PICTURE => MAX_FRAME,
-        PASTE_PNG => MAX_PNG,
-        _ => 0,
-    });
+    let limit = limit.min(packet_limit(kind));
     let len = AsyncReadExt::read_u32(input).await? as usize;
     ensure!(
         len > 0 && len <= limit,
@@ -646,6 +801,59 @@ async fn packet(input: &mut RecvStream, limit: usize) -> Result<(u8, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_accepts_wide_frames_and_rejects_excessive_width() -> Result<()> {
+        let wide = |width: u32| -> Result<Vec<u8>> {
+            let mut frame = 3_u16.to_be_bytes().to_vec();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut frame, 92).encode(
+                &vec![117; width as usize * 8 * 3],
+                width,
+                8,
+                image::ExtendedColorType::Rgb8,
+            )?;
+            Ok(frame)
+        };
+        let frame = decode(wide(3840)?)?;
+        assert_eq!(frame.display, 3);
+        assert_eq!(frame.image.resolution(), [3840, 8]);
+        assert!(decode(wide(3841)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn negotiated_quality_preserves_native_detail_and_legacy_limits() {
+        for level in 0..=2 {
+            let legacy = profile(None, level);
+            assert!(legacy.side <= 1920 && legacy.max_bytes + 2 <= LEGACY_FRAME);
+            let sharp = profile(Some(DesktopQuality::Sharp), level);
+            assert_eq!(sharp.side, 3840);
+            assert!(sharp.jpeg >= 90);
+            assert!(sharp.fps >= 5);
+            assert!(
+                profile(Some(DesktopQuality::Economy), level).side
+                    < profile(Some(DesktopQuality::Balanced), level).side
+            );
+        }
+        assert!(
+            profile(Some(DesktopQuality::Sharp), 0).fps
+                < profile(Some(DesktopQuality::Sharp), 1).fps
+        );
+    }
+
+    #[test]
+    fn copied_text_is_bounded_and_tied_to_request() -> Result<()> {
+        let mut packet = 42_u64.to_be_bytes().to_vec();
+        assert!(copied_text(&packet).is_err());
+        packet.extend_from_slice("Привет\nмир".as_bytes());
+        assert_eq!(copied_text(&packet)?, (42, "Привет\nмир"));
+        packet.push(0xff);
+        assert!(copied_text(&packet).is_err());
+        assert!(copied_text(&vec![1; MAX_PASTE + ID_SIZE + 1]).is_err());
+        assert_eq!(text_hash("А\nБ"), text_hash("А\r\nБ"));
+        assert_eq!(packet_limit(PASTE_PNG), MAX_PNG);
+        Ok(())
+    }
 
     #[test]
     fn screenshot_preserves_pixels_and_rejects_invalid_data() -> Result<()> {
@@ -693,6 +901,8 @@ mod tests {
                 control: true,
                 clipboard: false,
                 clipboard_png: false,
+                copy_text: false,
+                quality_profiles: false,
                 ..
             }
         ));

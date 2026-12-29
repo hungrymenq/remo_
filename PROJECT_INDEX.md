@@ -19,11 +19,13 @@
 | [login.rs](src/ui/login.rs), [sidebar.rs](src/ui/sidebar.rs), [workspace.rs](src/ui/workspace.rs), [theme.rs](src/ui/theme.rs) | Экран входа, настройки хоста, вкладки сессий и оформление |
 | [ssh_client.rs](src/network/ssh_client.rs), [files.rs](src/network/files.rs), [monitor.rs](src/network/monitor.rs) | Аутентификация, PTY, SFTP и опрос хостов |
 | [src/network/p2p_agent.rs](src/network/p2p_agent.rs), [protocol.rs](src/network/p2p_agent/protocol.rs), [share.rs](src/network/p2p_agent/share.rs) | Сопряжение по QUIC, закрепление TLS-отпечатка и SFTP в общей папке |
-| [desktop.rs](src/network/p2p_agent/desktop.rs), [native.rs](src/network/p2p_agent/desktop/native.rs), [remote_screen.rs](src/ui/remote_screen.rs) | Поток рабочего стола, захват DXGI, ввод Windows и панель просмотра |
-| [android/mod.rs](src/android/mod.rs), [adb.rs](src/android/adb.rs), [transport.rs](src/android/transport.rs), [wireless.rs](src/android/wireless.rs) | Сеанс захвата Android, USB-каналы, Wi‑Fi-сопряжение и сохранённое доверие |
+| [desktop.rs](src/network/p2p_agent/desktop.rs), [native.rs](src/network/p2p_agent/desktop/native.rs), [remote_screen.rs](src/ui/remote_screen.rs) | Поток рабочего стола, захват DXGI, ввод Windows, двусторонний текстовый буфер, вставка PNG и панель просмотра |
+| [android/mod.rs](src/android/mod.rs), [adb.rs](src/android/adb.rs), [transport.rs](src/android/transport.rs), [wireless.rs](src/android/wireless.rs) | Параллельные сеансы Android, USB-каналы, Wi‑Fi-сопряжение и сохранённое доверие |
 | [video.rs](src/android/video.rs), [control.rs](src/android/control.rs), [ui/android.rs](src/ui/android.rs), [wifi.rs](src/ui/android/wifi.rs) | H.264 и восстановление кадров, команды ввода, просмотр и окно сопряжения |
 | [terminal.rs](src/ui/terminal.rs), [file_manager.rs](src/ui/file_manager.rs) | Терминал и компоновка файлового менеджера |
 | [src/mcp/mod.rs](src/mcp/mod.rs), [transport.rs](src/mcp/transport.rs), [files.rs](src/mcp/files.rs), [ui/mcp.rs](src/ui/mcp.rs) | Инструменты MCP, HTTP и stdio, файловый доступ и настройки |
+| [mcp/android.rs](src/mcp/android.rs), [mcp/transport/android.rs](src/mcp/transport/android.rs) | Пять инструментов Android, проверка аргументов, локальные файлы, подготовка Termux, обращение из stdio к активному GUI |
+| [android/bridge.rs](src/android/bridge.rs), [android/exchange.rs](src/android/exchange.rs), [android/forward.rs](src/android/forward.rs) | Разрешения отдельных сеансов, команды MCP, обмен по ADB SYNC, PNG и локальный проброс SSH к телефону |
 | [src/updater/mod.rs](src/updater/mod.rs), [release.yml](.github/workflows/release.yml) | Проверка GitHub Releases, установка и упаковка для Windows/Linux |
 | [pane.rs](src/ui/file_manager/pane.rs), [queue.rs](src/ui/file_manager/queue.rs), [chrome.rs](src/ui/file_manager/chrome.rs) | Таблицы и навигация, групповая очередь, цвета и иконки |
 | [src/tray/mod.rs](src/tray/mod.rs), [assets/instruction_ru.md](assets/instruction_ru.md) | Системный трей и встроенное руководство |

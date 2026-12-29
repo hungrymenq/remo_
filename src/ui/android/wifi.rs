@@ -29,7 +29,13 @@ impl Form {
         self.code.zeroize();
     }
 
-    pub fn show(&mut self, ui: &mut Ui, runtime: &Handle, vault: &SharedVault) -> Option<String> {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        runtime: &Handle,
+        vault: &SharedVault,
+        active: Vec<String>,
+    ) -> Option<String> {
         if let Some(pending) = &mut self.pending {
             match pending.try_recv() {
                 Ok(Ok(id)) => {
@@ -71,7 +77,7 @@ impl Form {
                     .hint_text("Пусто для поиска в сети"),
             );
             if ui.button("Сопрячь и подключить").clicked() {
-                self.submit(ui, runtime, vault);
+                self.submit(ui, runtime, vault, active);
             }
         });
         if self.pending.is_some() {
@@ -83,7 +89,7 @@ impl Form {
         None
     }
 
-    fn submit(&mut self, ui: &Ui, runtime: &Handle, vault: &SharedVault) {
+    fn submit(&mut self, ui: &Ui, runtime: &Handle, vault: &SharedVault, active: Vec<String>) {
         let addresses = wireless::address(&self.pairing_address)
             .and_then(|pairing| Ok((pairing, optional_address(&self.session_address)?)));
         let (pairing, session) = match addresses {
@@ -100,7 +106,7 @@ impl Form {
         let vault = vault.clone();
         let ctx = ui.ctx().clone();
         runtime.spawn(async move {
-            let _ = tx.send(wireless::pair_device(vault, pairing, code, session).await);
+            let _ = tx.send(wireless::pair_device(vault, pairing, code, session, active).await);
             ctx.request_repaint();
         });
     }

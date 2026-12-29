@@ -89,6 +89,7 @@ pub async fn pair_device(
     address: SocketAddr,
     code: SecretString,
     session_address: Option<SocketAddr>,
+    active: Vec<String>,
 ) -> Result<String> {
     let code = code.expose_secret();
     ensure!(
@@ -123,6 +124,10 @@ pub async fn pair_device(
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
         "Телефон прислал недопустимый идентификатор сопряжения"
+    );
+    ensure!(
+        !active.contains(&id),
+        "Сначала отключите этот телефон, затем повторите сопряжение"
     );
     let stored = id.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
@@ -209,7 +214,7 @@ pub async fn connect(
     id: &str,
     address: Option<SocketAddr>,
 ) -> Result<(Client, Link)> {
-    let mut device = vault
+    let device = vault
         .lock()
         .map_err(|_| anyhow!("Хранилище недоступно"))?
         .android_wifi()
@@ -265,19 +270,10 @@ pub async fn connect(
         .filter(|ch| !ch.is_control())
         .take(64)
         .collect();
-    if !title.is_empty() {
-        device.name = title;
-    }
-    device.public_key = Some(fingerprint);
-    device.address = Some(address);
     let id = id.to_owned();
     let vault = vault.clone();
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        vault
-            .lock()
-            .map_err(|_| anyhow!("Хранилище недоступно"))?
-            .set_android_wifi(id, Some(device))?;
-        Ok(())
+    tokio::task::spawn_blocking(move || {
+        save_connection(&vault, id, device, title, fingerprint, address)
     })
     .await
     .context("Не удалось сохранить подключение Android")??;
@@ -285,6 +281,37 @@ pub async fn connect(
         .split()
         .context("Не удалось открыть каналы Android по Wi‑Fi")?;
     Ok((Client(writer), Link(reader)))
+}
+
+fn save_connection(
+    vault: &SharedVault,
+    id: String,
+    mut original: AndroidWifi,
+    title: String,
+    fingerprint: [u8; 32],
+    address: SocketAddr,
+) -> Result<()> {
+    // Пока шёл обмен TLS, владелец мог удалить пару или подключить её заново.
+    // Проверка и запись должны выполняться под одной блокировкой.
+    let mut vault = vault.lock().map_err(|_| anyhow!("Хранилище недоступно"))?;
+    let current = vault
+        .android_wifi()
+        .get(&id)
+        .context("Сопряжение Android удалено во время подключения")?;
+    ensure!(
+        current.public_key == original.public_key
+            && current.paired_ip == original.paired_ip
+            && current.address == original.address
+            && current.name == original.name,
+        "Сопряжение Android изменилось. Подключитесь заново"
+    );
+    if !title.is_empty() {
+        original.name = title;
+    }
+    original.public_key = Some(fingerprint);
+    original.address = Some(address);
+    vault.set_android_wifi(id, Some(original))?;
+    Ok(())
 }
 
 struct TlsOnly;
@@ -396,6 +423,7 @@ impl ServerCertVerifier for PeerKey {
     }
 }
 
+#[derive(Clone)]
 pub struct Client(Writer);
 pub struct Link(Reader);
 
@@ -431,6 +459,60 @@ pub struct Stream {
 }
 
 impl Stream {
+    pub(super) async fn forward(
+        &self,
+        socket: TcpStream,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        use libadb::channel::SelectResult;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut read, mut write) = socket.into_split();
+        // Не прерываем отправку пакетов libadb при завершении соседней
+        // задачи. В частности, select_channel дожидается отправки OKAY.
+        let from_phone = async {
+            let _guard = stop.drop_guard_ref();
+            let mut bytes = vec![0; 32 * 1024];
+            while !stop.is_cancelled() {
+                let count = match self
+                    .writer
+                    .select_channel(self.id, &mut bytes, stop.cancelled())
+                    .await
+                {
+                    Ok(SelectResult::Data(count)) if count > 0 => count,
+                    Ok(_) | Err(libadb::Error::ChannelClosed) => break,
+                    Err(error) => return Err(error).context("Ошибка чтения канала SSH по Wi‑Fi"),
+                };
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => break,
+                    result = timeout(IO_TIMEOUT, write.write_all(&bytes[..count])) => {
+                        result.context("Клиент SSH не принимает данные")??;
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let to_phone = async {
+            let _guard = stop.drop_guard_ref();
+            let mut bytes = vec![0; 32 * 1024];
+            loop {
+                let count = tokio::select! {
+                    biased;
+                    () = stop.cancelled() => break,
+                    result = read.read(&mut bytes) => result?,
+                };
+                if count == 0 {
+                    break;
+                }
+                self.write_all(&bytes[..count]).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (incoming, outgoing) = tokio::join!(from_phone, to_phone);
+        incoming.and(outgoing)
+    }
+
     async fn read(&self, buffer: &mut [u8]) -> Result<Option<usize>> {
         match self.writer.read_channel(self.id, buffer).await {
             Ok(count) => Ok(Some(count)),
@@ -481,6 +563,60 @@ impl Drop for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_connection_cannot_restore_or_overwrite_a_replaced_pair() {
+        use crate::config::vault::UnlockedVault;
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.enc");
+        let password: SecretString = "Пароль тестового профиля".to_owned().into();
+        let vault = Arc::new(Mutex::new(UnlockedVault::create(&path, &password).unwrap()));
+        let address: SocketAddr = "127.0.0.1:4321".parse().unwrap();
+        let original = AndroidWifi {
+            name: "Телефон".to_owned(),
+            paired_ip: address.ip(),
+            address: Some(address),
+            public_key: Some([1; 32]),
+        };
+        let late = || {
+            save_connection(
+                &vault,
+                "adb-test".into(),
+                original.clone(),
+                "Старый".into(),
+                [1; 32],
+                address,
+            )
+        };
+        let replace = |record| {
+            vault
+                .lock()
+                .unwrap()
+                .set_android_wifi("adb-test".into(), record)
+                .unwrap()
+        };
+        replace(Some(original.clone()));
+        replace(None);
+        assert!(late().is_err());
+        assert!(
+            !vault
+                .lock()
+                .unwrap()
+                .android_wifi()
+                .contains_key("adb-test")
+        );
+        replace(Some(AndroidWifi {
+            public_key: Some([2; 32]),
+            ..original.clone()
+        }));
+        assert!(late().is_err());
+        let vault = vault.lock().unwrap();
+        let current = &vault.android_wifi()["adb-test"];
+        assert_eq!(current.public_key, Some([2; 32]));
+        assert_eq!(current.name, "Телефон");
+    }
 
     #[test]
     fn matches_only_the_paired_device_discovery_record() {

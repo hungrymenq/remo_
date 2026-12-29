@@ -178,7 +178,7 @@ impl Share {
     }
 }
 
-async fn exchange(cache: &Path) -> Result<PathBuf> {
+pub(super) async fn exchange(cache: &Path) -> Result<PathBuf> {
     let directory = cache.join("mcp");
     fs::create_dir_all(&directory).await?;
     let canonical_cache = fs::canonicalize(cache).await?;
@@ -190,7 +190,7 @@ async fn exchange(cache: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn local_path(directory: &Path, name: &str) -> Result<PathBuf> {
+pub(super) fn local_path(directory: &Path, name: &str) -> Result<PathBuf> {
     ensure!(
         components(name)?.count() == 1,
         "Укажите имя файла в cache/mcp"

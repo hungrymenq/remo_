@@ -377,7 +377,10 @@ pub struct Client {
 }
 
 impl Client {
-    pub async fn open(&mut self, service: &str) -> Result<Option<Stream>> {
+    pub fn open<'a>(
+        &mut self,
+        service: &'a str,
+    ) -> impl Future<Output = Result<Option<Stream>>> + Send + use<'a> {
         let id = self.next_id;
         self.next_id += 1;
         let (tx, rx) = mpsc::channel(4);
@@ -389,24 +392,27 @@ impl Client {
             buffered: Cursor::new(Vec::new()),
             limit: self.limit,
         };
-        let mut data = service.as_bytes().to_vec();
-        data.push(0);
-        self.send
-            .send(Request::Open(Packet::new(OPEN, id, 0, data), tx))
-            .await
-            .map_err(|_| anyhow!("Сеанс ADB завершён"))?;
-        let response = timeout(IO_TIMEOUT, stream.receive())
-            .await
-            .context("ADB не открыл канал вовремя")??;
-        if response.command == CLSE && response.first == 0 {
-            return Ok(None);
+        async move {
+            let mut data = service.as_bytes().to_vec();
+            data.push(0);
+            stream
+                .send
+                .send(Request::Open(Packet::new(OPEN, id, 0, data), tx))
+                .await
+                .map_err(|_| anyhow!("Сеанс ADB завершён"))?;
+            let response = timeout(IO_TIMEOUT, stream.receive())
+                .await
+                .context("ADB не открыл канал вовремя")??;
+            if response.command == CLSE && response.first == 0 {
+                return Ok(None);
+            }
+            ensure!(
+                response.command == OKAY && response.first != 0,
+                "ADB не открыл канал"
+            );
+            stream.remote = response.first;
+            Ok(Some(stream))
         }
-        ensure!(
-            response.command == OKAY && response.first != 0,
-            "ADB не открыл канал"
-        );
-        stream.remote = response.first;
-        Ok(Some(stream))
     }
 }
 
@@ -420,6 +426,43 @@ pub struct Stream {
 }
 
 impl Stream {
+    // В потоке SSH телефон может прислать WRTE до ответа OKAY на нашу
+    // передачу. Разрешаем чтение в это время, но не вторую запись.
+    pub(super) async fn forward(&mut self, mut socket: tokio::net::TcpStream) -> Result<()> {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            time::{Instant, sleep_until},
+        };
+        let mut buffer = vec![0; self.limit.min(32 * 1024)];
+        let mut ack_due = None;
+        loop {
+            tokio::select! {
+                packet = self.receive() => {
+                    let packet = packet?;
+                    match packet.command {
+                        WRTE => {
+                            timeout(IO_TIMEOUT, socket.write_all(&packet.data)).await
+                                .context("Клиент SSH не принимает данные")??;
+                            self.send(OKAY, Vec::new()).await?;
+                        }
+                        OKAY if ack_due.is_some() => ack_due = None,
+                        CLSE => return Ok(()),
+                        _ => bail!("Неожиданный ответ в канале SSH"),
+                    }
+                }
+                count = socket.read(&mut buffer), if ack_due.is_none() => {
+                    let count = count?;
+                    if count == 0 { return Ok(()) }
+                    self.send(WRTE, buffer[..count].to_vec()).await?;
+                    ack_due = Some(Instant::now() + IO_TIMEOUT);
+                }
+                () = async { if let Some(when) = ack_due { sleep_until(when).await } }, if ack_due.is_some() => {
+                    bail!("Телефон не подтвердил данные SSH");
+                }
+            }
+        }
+    }
+
     async fn receive(&mut self) -> Result<Packet> {
         let packet = self.rx.recv().await.context("Канал ADB закрыт")?;
         ensure!(
@@ -513,6 +556,53 @@ mod tests {
         assert_eq!(public.len(), 524);
         assert_eq!(&public[..4], &64u32.to_le_bytes());
         assert_eq!(&public[520..], &65537u32.to_le_bytes());
+    }
+
+    #[tokio::test]
+    async fn termux_forward_accepts_data_before_usb_ack() -> Result<()> {
+        use crate::android::{forward::Forward, transport};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpStream,
+        };
+        use tokio_util::sync::CancellationToken;
+
+        let (send, mut requests) = mpsc::channel(16);
+        let mut client = transport::Client::Usb(Client {
+            send,
+            next_id: 21,
+            limit: 4096,
+        });
+        let mut forward = Forward::default();
+        let access = CancellationToken::new();
+        let port = forward.start(&mut client, access.clone()).await?;
+        timeout(IO_TIMEOUT, async {
+            let mut socket = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+            forward.serve(&mut client).await;
+            let Some(Request::Open(open, incoming)) = requests.recv().await else {
+                bail!("Канал SSH не открыт");
+            };
+            assert_eq!(open.data, b"tcp:8022\0");
+            assert_eq!(open.first, 21);
+            incoming.send(Packet::new(OKAY, 7, 21, vec![])).await.unwrap();
+            socket.write_all(b"a").await?;
+            let Some(Request::Send(write)) = requests.recv().await else {
+                bail!("Нет запроса на запись");
+            };
+            assert_eq!(write.command, WRTE);
+            assert_eq!(write.data, b"a");
+            incoming.send(Packet::new(WRTE, 7, 21, b"reply".to_vec())).await.unwrap();
+            let mut response = [0; 5];
+            socket.read_exact(&mut response).await?;
+            assert_eq!(&response, b"reply");
+            assert!(matches!(requests.recv().await, Some(Request::Send(packet)) if packet.command == OKAY));
+            incoming.send(Packet::new(OKAY, 7, 21, vec![])).await.unwrap();
+            socket.write_all(b"x").await?;
+            assert!(matches!(requests.recv().await, Some(Request::Send(packet)) if packet.command == WRTE && packet.data == b"x"));
+            access.cancel();
+            assert!(matches!(requests.recv().await, Some(Request::Close(21, 7))));
+            Ok::<_, anyhow::Error>(())
+        }).await?
     }
 
     #[tokio::test]

@@ -58,6 +58,15 @@ impl Paths {
     }
 }
 
+#[cfg(all(windows, feature = "remote-screen"))]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub enum DesktopQuality {
+    Sharp,
+    #[default]
+    Balanced,
+    Economy,
+}
+
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Settings {
@@ -72,6 +81,8 @@ pub struct Settings {
     pub device_receive: bool,
     #[cfg(feature = "agent")]
     pub device_reconnect: bool,
+    #[cfg(all(windows, feature = "remote-screen"))]
+    pub desktop_quality: DesktopQuality,
 }
 
 impl Default for Settings {
@@ -88,6 +99,8 @@ impl Default for Settings {
             device_receive: false,
             #[cfg(feature = "agent")]
             device_reconnect: false,
+            #[cfg(all(windows, feature = "remote-screen"))]
+            desktop_quality: DesktopQuality::default(),
         }
     }
 }
@@ -121,4 +134,46 @@ pub(super) fn write_atomic(path: &Path, data: &[u8], replace: bool) -> io::Resul
         temporary.persist_noclobber(path)?;
     }
     Ok(())
+}
+
+#[cfg(all(test, windows, feature = "remote-screen"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_keep_connection_options_and_default_to_balanced() -> Result<()> {
+        let settings: Settings = serde_json::from_str(
+            r#"{"device_port":9012,"device_receive":true,"device_mode":"Receive"}"#,
+        )?;
+        assert_eq!(settings.device_port, 9012);
+        assert!(settings.device_receive);
+        assert!(settings.device_mode == devices::StartMode::Receive);
+        assert_eq!(settings.desktop_quality, DesktopQuality::Balanced);
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_quality_survives_settings_save_and_reload() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let paths = Paths {
+            executable: root.join("remote-nexus.exe"),
+            config: root.to_owned(),
+            logs: root.to_owned(),
+            cache: root.to_owned(),
+        };
+        for desktop_quality in [
+            DesktopQuality::Sharp,
+            DesktopQuality::Balanced,
+            DesktopQuality::Economy,
+        ] {
+            Settings {
+                desktop_quality,
+                ..Settings::default()
+            }
+            .save(&paths)?;
+            assert_eq!(Settings::load(&paths)?.desktop_quality, desktop_quality);
+        }
+        Ok(())
+    }
 }

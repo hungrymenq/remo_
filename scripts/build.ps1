@@ -28,10 +28,17 @@ try {
         Write-Host 'Проверка форматирования и предупреждений.'
         Invoke-Cargo -CargoArgs @('fmt', '--all', '--', '--check')
         Invoke-Cargo -CargoArgs @('clippy', '--release', '--locked', '--jobs', $Jobs, '--', '-D', 'warnings')
+        Write-Host 'Последовательный запуск тестов.'
+        Invoke-Cargo -CargoArgs @('test', '--release', '--locked', '--jobs', $Jobs, '--', '--test-threads=1')
     }
-    Write-Host "Сборка remote-nexus. Задач Cargo: $Jobs."
+    Write-Host "Сборка remote-nexus с числом задач Cargo до $Jobs."
     Invoke-Cargo -CargoArgs @('build', '--release', '--locked', '--jobs', $Jobs)
     $releaseDirectory = Join-Path $projectRoot 'release_app/sidebar'
+    $workingApp = Join-Path $releaseDirectory $artifact
+    if (Get-Process -Name 'remote-nexus' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $workingApp }) {
+        $releaseDirectory = Join-Path $projectRoot 'release_app/checked'
+        Write-Host 'Приложение запущено. Сохраняю сборку отдельно от рабочего профиля.'
+    }
     New-Item -ItemType Directory -Path $releaseDirectory -Force | Out-Null
     $destination = Join-Path $releaseDirectory $artifact
     Copy-Item -LiteralPath (Join-Path $buildDirectory "release/$artifact") -Destination $destination -Force

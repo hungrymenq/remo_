@@ -8,12 +8,16 @@ use quinn::Connection;
 use tokio::runtime::Handle;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
+use crate::config::DesktopQuality;
 use crate::network::p2p_agent::desktop::{
-    Button, Command, Display, MAX_PASTE, Notice, Picture, Viewer,
+    Button, Command, Display, MAX_PASTE, Notice, Picture, Viewer, clipboard_sequence, text_hash,
+    write_copy,
 };
 
 #[derive(Default)]
 pub struct Screen {
+    profiles: bool,
+    requested: Option<DesktopQuality>,
     viewer: Option<Viewer>,
     texture: Option<TextureHandle>,
     live: bool,
@@ -34,6 +38,8 @@ impl Screen {
     }
 
     pub fn stop(&mut self) {
+        self.profiles = false;
+        self.requested = None;
         self.viewer = None;
         self.texture = None;
         self.live = false;
@@ -44,7 +50,7 @@ impl Screen {
         self.clipboard = false;
     }
 
-    pub fn update(&mut self, ctx: &egui::Context) {
+    pub fn update(&mut self, ctx: &egui::Context, quality: DesktopQuality) {
         let Some(viewer) = &self.viewer else { return };
         viewer.set_visible(true);
         let mut done = false;
@@ -55,14 +61,23 @@ impl Screen {
                     control,
                     clipboard,
                     clipboard_png,
+                    copy_text,
+                    quality_profiles,
                 } => {
+                    self.profiles = quality_profiles;
                     self.displays = displays;
                     self.may_control = control;
                     self.clipboard = clipboard;
                     self.input.clipboard_png = clipboard_png;
+                    self.input.copy_text = copy_text && control;
                     self.state = "Ожидаю изображение…".to_owned();
                 }
                 Notice::Status(_) => {}
+                Notice::Copied(request, text) => {
+                    if self.live && self.may_control && self.input.enabled {
+                        self.input.accept_copy(request, &text);
+                    }
+                }
                 Notice::PasteError => {
                     self.input.paste_notice = Some(
                         "Не удалось подготовить снимок. Выберите меньшую область (PNG до 16 МиБ).",
@@ -73,6 +88,10 @@ impl Screen {
                     done = true;
                 }
             }
+        }
+        if !done && self.profiles && self.requested != Some(quality) {
+            done = !viewer.send(Command::Quality(quality));
+            self.requested = Some(quality);
         }
         if done {
             self.stop();
@@ -85,18 +104,19 @@ impl Screen {
     fn present(&mut self, ctx: &egui::Context, picture: Option<Picture>) {
         match picture {
             Some(Picture::Frame(frame)) if frame.display == self.monitor => {
+                let options = egui::TextureOptions {
+                    mipmap_mode: Some(egui::TextureFilter::Linear),
+                    ..egui::TextureOptions::LINEAR
+                };
                 if let Some(texture) = &mut self.texture {
                     if texture.resolution() == frame.image.resolution() {
-                        texture.set_partial([0, 0], frame.image, egui::TextureOptions::LINEAR);
+                        texture.set_partial([0, 0], frame.image, options);
                     } else {
-                        texture.set(frame.image, egui::TextureOptions::LINEAR);
+                        texture.set(frame.image, options);
                     }
                 } else {
-                    self.texture = Some(ctx.load_texture(
-                        "Экран второго компьютера",
-                        frame.image,
-                        egui::TextureOptions::LINEAR,
-                    ));
+                    self.texture =
+                        Some(ctx.load_texture("Экран второго компьютера", frame.image, options));
                 }
                 self.live = true;
                 self.state.clear();
@@ -117,6 +137,7 @@ impl Screen {
     }
 
     pub fn hide(&mut self) {
+        self.input.pending_copy = None;
         if let Some(viewer) = &self.viewer {
             self.input.release(viewer);
             viewer.set_visible(false);
@@ -145,6 +166,7 @@ impl Screen {
                 }
             });
         if previous != self.monitor {
+            self.input.pending_copy = None;
             self.input.release(viewer);
             self.live = false;
             self.state = "Переключаю монитор…".to_owned();
@@ -215,6 +237,7 @@ impl Screen {
             .changed()
         {
             self.input.release(viewer);
+            self.input.pending_copy = None;
             if !viewer.send(Command::Control(self.input.enabled)) {
                 self.disconnected();
             }
@@ -240,8 +263,12 @@ impl Screen {
             let available = ui.available_size().max(egui::vec2(1.0, 1.0));
             let region = ui.allocate_space(available).1;
             let native = texture.resolution_vec2();
-            let scale = (region.width() / native.x).min(region.height() / native.y);
-            let rect = Rect::from_center_size(region.center(), native * scale);
+            let rect = fit_screen(
+                region,
+                native,
+                ui.ctx().pixels_per_point(),
+                self.requested == Some(DesktopQuality::Sharp),
+            );
             ui.painter()
                 .rect_filled(region, 6.0, Color32::from_rgb(12, 11, 16));
             ui.painter().image(
@@ -296,13 +323,12 @@ enum PasteSource {
     Remote,
 }
 
-fn clipboard_sequence() -> u32 {
-    // Читаем только номер изменения, содержимое остаётся на своём ПК.
-    unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
-}
-
 #[derive(Default)]
 struct Controls {
+    copy_text: bool,
+    copy_id: u64,
+    pending_copy: Option<(u64, u32, std::time::Instant)>,
+    synced: Option<(u32, [u8; 32])>,
     source: PasteSource,
     remote_copy: Option<u32>,
     clipboard_png: bool,
@@ -318,6 +344,45 @@ struct Controls {
 }
 
 impl Controls {
+    fn copy(&mut self, viewer: &Viewer, cut: bool) -> bool {
+        let sequence = clipboard_sequence();
+        self.remote_copy = Some(sequence);
+        self.paste_notice = None;
+        if !self.copy_text {
+            return self.shortcut(viewer, if cut { VK_X } else { VK_C });
+        }
+        self.copy_id = self.copy_id.wrapping_add(1);
+        self.pending_copy = Some((self.copy_id, sequence, std::time::Instant::now()));
+        viewer.send(Command::Copy {
+            request: self.copy_id,
+            cut,
+        })
+    }
+
+    fn accept_copy(&mut self, request: u64, text: &str) {
+        let Some((id, sequence, start)) = self.pending_copy else {
+            return;
+        };
+        if request != id {
+            return;
+        }
+        self.pending_copy = None;
+        if start.elapsed().as_secs() >= 5 || clipboard_sequence() != sequence {
+            return;
+        }
+        let hash = text_hash(text);
+        if self.synced == Some((sequence, hash)) {
+            return;
+        }
+        match write_copy(sequence, text) {
+            Ok(updated) => {
+                self.remote_copy = Some(updated);
+                self.synced = Some((updated, hash));
+            }
+            Err(_) => self.paste_notice = Some("Не удалось обновить буфер основного ПК."),
+        }
+    }
+
     fn use_remote(&self, current: u32) -> bool {
         match self.source {
             PasteSource::Auto => self.remote_copy == Some(current),
@@ -533,18 +598,7 @@ impl Controls {
                     send_text(viewer, &text)
                 }
                 Event::Paste(_) | Event::PasteImage(_) => self.paste(viewer, event, clipboard),
-                Event::Copy | Event::Cut => {
-                    self.remote_copy = Some(clipboard_sequence());
-                    self.paste_notice = None;
-                    self.shortcut(
-                        viewer,
-                        if matches!(event, Event::Copy) {
-                            VK_C
-                        } else {
-                            VK_X
-                        },
-                    )
-                }
+                Event::Copy | Event::Cut => self.copy(viewer, matches!(event, Event::Cut)),
                 _ => true,
             };
             if !keep {
@@ -604,6 +658,17 @@ fn send_text(viewer: &Viewer, text: &str) -> bool {
         text = remaining;
     }
     true
+}
+
+fn fit_screen(region: Rect, native: egui::Vec2, ppp: f32, sharp: bool) -> Rect {
+    // Границы текстуры и область ввода лежат на одних физических пикселях.
+    let min = (region.min.to_vec2() * ppp).ceil();
+    let available = ((region.max.to_vec2() * ppp).floor() - min).max(vec2(1., 1.));
+    let scale = (available.x / native.x).min(available.y / native.y);
+    let scale = if sharp { scale.min(1.) } else { scale };
+    let size = (native * scale).round().max(vec2(1., 1.));
+    let start = min + ((available - size) * 0.5).floor();
+    Rect::from_min_size((start / ppp).to_pos2(), size / ppp)
 }
 
 fn normalize(rect: Rect, pos: egui::Pos2) -> (u16, u16) {
@@ -701,6 +766,44 @@ fn virtual_key(key: Key) -> Option<(u16, bool)> {
 mod tests {
     use super::*;
     use crate::network::p2p_agent::desktop::Frame;
+
+    #[test]
+    fn sharp_screen_matches_physical_pixels_and_input() {
+        let native = vec2(1920., 1080.);
+        for ppp in [1.0, 1.25, 1.5] {
+            let region = Rect::from_min_size(pos2(7.4, 3.3), vec2(2560., 1440.) / ppp);
+            let rect = fit_screen(region, native, ppp, true);
+            assert_eq!((rect.size() * ppp).round(), native);
+            assert_eq!(normalize(rect, rect.min), (0, 0));
+            assert_eq!(normalize(rect, rect.max), (u16::MAX, u16::MAX));
+            let reduced = fit_screen(region, native * 2., ppp, true);
+            assert!(region.contains_rect(reduced));
+            assert!((reduced.aspect_ratio() - 16. / 9.).abs() < 0.002);
+        }
+    }
+
+    #[test]
+    fn old_or_unrequested_copy_does_not_write_clipboard() {
+        let (viewer, mut commands) = Viewer::for_input_test();
+        let mut input = Controls {
+            copy_text: true,
+            ..Default::default()
+        };
+        assert!(input.copy(&viewer, false));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Copy {
+                request: 1,
+                cut: false
+            })
+        ));
+        assert!(input.copy(&viewer, true));
+        input.accept_copy(1, "Устаревший ответ");
+        assert_eq!(input.pending_copy.map(|p| p.0), Some(2));
+        input.pending_copy = None;
+        input.accept_copy(2, "Ответ после отключения");
+        assert!(input.synced.is_none());
+    }
 
     #[test]
     fn automatic_paste_follows_the_last_copy_per_session() {

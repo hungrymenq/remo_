@@ -1,6 +1,6 @@
 [package]
 name = "remote-nexus"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.95"
 
@@ -8,7 +8,7 @@ rust-version = "1.95"
 default = ["agent", "remote-screen", "android"]
 agent = ["dep:quinn", "dep:rcgen"]
 remote-screen = ["agent", "dep:arboard", "dep:image", "dep:windows-capture"]
-android = ["dep:libadb", "dep:mdns-sd", "dep:nusb", "dep:openh264", "dep:rand", "dep:rsa", "dep:sha1", "dep:socket2"]
+android = ["dep:image", "dep:libadb", "dep:mdns-sd", "dep:nusb", "dep:openh264", "dep:rand", "dep:rsa", "dep:sha1", "dep:socket2"]
 
 [dependencies]
 alacritty_terminal = { version = "0.26.0", default-features = false }

@@ -25,6 +25,15 @@ pub enum Action {
 
 impl Card<'_> {
     pub fn show(self, ui: &mut Ui, compact: bool) -> Option<Action> {
+        self.show_with_response(ui, compact, |_| {})
+    }
+
+    pub fn show_with_response(
+        self,
+        ui: &mut Ui,
+        compact: bool,
+        on_card: impl FnOnce(&Response),
+    ) -> Option<Action> {
         let palette = Palette::new(ui);
         let rect = ui.allocate_space(vec2(ui.available_width(), 44.0)).1;
         let close_size = if compact { 15.0 } else { 24.0 };
@@ -44,6 +53,7 @@ impl Card<'_> {
             _ => format!("{} · {}", self.protocol, self.status.label()),
         };
         let response = response.on_hover_text(format!("{} · {latency}", self.title));
+        on_card(&response);
         let dot = sidebar::color(self.status);
         if compact {
             self.icon.paint(ui.painter(), rect.center(), palette.text);

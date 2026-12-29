@@ -61,6 +61,8 @@ pub struct Desktop {
     devices: crate::ui::devices::Panel,
     #[cfg(all(windows, feature = "android"))]
     android: crate::ui::android::Panel,
+    #[cfg(all(windows, feature = "android"))]
+    hidden_in_tray: bool,
     update: Option<Available>,
     checking_update: bool,
     installing_update: bool,
@@ -118,6 +120,8 @@ impl Desktop {
             devices,
             #[cfg(all(windows, feature = "android"))]
             android: crate::ui::android::Panel::default(),
+            #[cfg(all(windows, feature = "android"))]
+            hidden_in_tray: false,
             update: None,
             checking_update: false,
             installing_update: false,
@@ -443,7 +447,13 @@ impl eframe::App for Desktop {
         self.mcp.update(self.settings.mcp_port);
         #[cfg(all(windows, feature = "android"))]
         {
-            self.android.update(&self.runtime, ctx, self.vault.as_ref());
+            let visible = self.active == ActiveSession::Android
+                && !self.hidden_in_tray
+                && !ctx.input(|input| input.viewport().minimized.unwrap_or(false));
+            self.android
+                .set_mcp(self.mcp.listening().then_some(&self.mcp.android));
+            self.android
+                .update(&self.runtime, ctx, self.vault.as_ref(), visible);
             if !ctx.input(|input| input.focused) {
                 self.android.release_input();
             }
@@ -478,6 +488,11 @@ impl eframe::App for Desktop {
             for action in tray.events() {
                 match action {
                     tray::Action::Restore => {
+                        #[cfg(all(windows, feature = "android"))]
+                        {
+                            self.hidden_in_tray = false;
+                            ctx.request_repaint();
+                        }
                         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                         ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -494,6 +509,11 @@ impl eframe::App for Desktop {
                 && ctx.input(|input| input.viewport().close_requested())
             {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                #[cfg(all(windows, feature = "android"))]
+                {
+                    self.hidden_in_tray = true;
+                    ctx.request_repaint();
+                }
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             }
         }

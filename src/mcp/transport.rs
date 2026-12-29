@@ -34,6 +34,11 @@ use crate::config::{
     vault::{Credentials, UnlockedVault},
 };
 
+#[cfg(all(windows, feature = "android"))]
+mod android;
+#[cfg(all(windows, feature = "android"))]
+pub(super) use android::android_proxy;
+
 const TOKEN_ID: &str = "mcp-http-token";
 
 pub fn token(vault: &mut UnlockedVault) -> Result<SecretString> {
@@ -59,6 +64,8 @@ pub async fn serve_http(
     let listener = TcpListener::bind(address)
         .await
         .context("Не удалось открыть порт MCP")?;
+    #[cfg(all(windows, feature = "android"))]
+    let _listener_marker = android::hold_listener(&access.paths, port)?;
     let config = StreamableHttpServerConfig::default()
         .with_allowed_hosts([address.to_string(), format!("localhost:{port}")])
         .enforce_origin_validation()
@@ -179,8 +186,11 @@ mod tests {
             cache: temporary.path().to_owned(),
             logs: temporary.path().to_owned(),
         };
+        let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = reservation.local_addr()?.port();
         Settings {
             mcp_enabled: true,
+            mcp_port: port,
             ..Default::default()
         }
         .save(&paths)?;
@@ -188,8 +198,17 @@ mod tests {
         let mut vault = UnlockedVault::create(&paths.vault(), &password)?;
         let secret = token(&mut vault)?;
         let access = Access::new(paths, Arc::new(Mutex::new(vault)), Default::default());
-        let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let port = reservation.local_addr()?.port();
+        #[cfg(all(windows, feature = "android"))]
+        let (access, stdio, instance, phones) = {
+            let lock = access.paths.lock()?;
+            let phones = crate::android::bridge::Registry::default();
+            (
+                access.clone().with_android(phones.clone()),
+                access,
+                lock,
+                phones,
+            )
+        };
         drop(reservation);
         let stop = CancellationToken::new();
         let (ready, wait) = tokio::sync::oneshot::channel();
@@ -203,6 +222,30 @@ mod tests {
             },
         ));
         tokio::time::timeout(std::time::Duration::from_secs(5), wait).await??;
+        #[cfg(all(windows, feature = "android"))]
+        {
+            let devices = android_proxy(&stdio, "list_android_devices", json!({})).await?;
+            assert_eq!(devices["devices"], json!([]));
+            let (phone, _input) = crate::android::test_session();
+            let permission = phones.grant(&phone, "Телефон".into(), "USB")?;
+            let devices = android_proxy(&stdio, "list_android_devices", json!({})).await?;
+            assert_eq!(devices["devices"][0]["name"], "Телефон");
+            let id = &devices["devices"][0]["device_id"];
+            assert!(id.is_string());
+            drop(permission);
+            let refused = android_proxy(
+                &stdio,
+                "android_screenshot",
+                json!({"device_id":id,"local_name":"отказ.png"}),
+            )
+            .await
+            .unwrap_err();
+            assert!(refused.to_string().contains("доступ MCP отозван"));
+            assert!(!stdio.paths.cache.join("mcp/отказ.png").exists());
+            phone.cancel.cancel();
+            phone.task.await?;
+            assert!(android_proxy(&stdio, "ssh_exec", json!({})).await.is_err());
+        }
         let result = tokio::task::spawn_blocking(move || {
             let agent = ureq::Agent::config_builder()
                 .proxy(None)
@@ -230,6 +273,12 @@ mod tests {
                 .header("Mcp-Session-Id", &session).header("Mcp-Protocol-Version", "2025-11-25");
             let authorized = request().send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?;
             assert_eq!(authorized.status().as_u16(), 202);
+            let mut tools = request().send(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#)?;
+            let list = read_response(&mut tools).context("Список инструментов MCP")?;
+            let tools = list["result"]["tools"].as_array().context("Отсутствуют инструменты MCP")?;
+            for name in ["list_android_devices", "android_exec_adb", "android_push_file", "android_pull_file", "android_screenshot"] {
+                assert_eq!(tools.iter().any(|tool| tool["name"] == name), cfg!(all(windows, feature = "android")));
+            }
             let mut results = request().send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_hosts","arguments":{}}}"#)?;
             let data = read_response(&mut results).context("Ответ инструмента MCP")?;
             assert_eq!(data["result"]["structuredContent"]["hosts"], json!([]));
@@ -238,6 +287,14 @@ mod tests {
         stop.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(5), server).await???;
         result??;
+        #[cfg(all(windows, feature = "android"))]
+        {
+            let error = android_proxy(&stdio, "list_android_devices", json!({}))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("запустите"));
+            drop(instance);
+        }
         Ok(())
     }
 }

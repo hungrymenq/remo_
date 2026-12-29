@@ -12,7 +12,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 
-use super::{Commands, Output, Phase, SIZE_TIMEOUT, control::display_power, transport::Stream};
+use super::{Output, Phase, SIZE_TIMEOUT, control::display_power, transport::Stream};
 
 const MAX_PACKET: usize = 4 * 1024 * 1024;
 const RESET_VIDEO: &[u8] = &[17];
@@ -171,14 +171,16 @@ pub async fn read(
 
 pub async fn control(
     mut stream: Stream,
-    commands: &mut Commands,
+    input: &mut mpsc::Receiver<Vec<u8>>,
+    mcp_text: &mut mpsc::Receiver<super::bridge::TextJob>,
+    power_changes: &mut tokio::sync::watch::Receiver<Option<bool>>,
     mut resets: mpsc::Receiver<()>,
     output: &Output,
 ) -> Result<()> {
     let mut status = output.status.subscribe();
     let mut deadline = Some(Instant::now() + SIZE_TIMEOUT);
     let mut reset_open = true;
-    let initial_power = *commands.display_power.borrow_and_update();
+    let initial_power = *power_changes.borrow_and_update();
     if let Some(on) = initial_power {
         stream.write_all(&display_power(on)).await?;
     }
@@ -203,18 +205,26 @@ pub async fn control(
             () = async { match deadline { Some(deadline) => sleep_until(deadline).await, None => pending().await } } => {
                 return Err(VideoError::FrameTimeout.into());
             }
-            result = commands.display_power.changed() => {
+            result = power_changes.changed() => {
                 if result.is_err() {
                     return Ok(());
                 }
-                let power = *commands.display_power.borrow_and_update();
+                let power = *power_changes.borrow_and_update();
                 if let Some(on) = power {
                     stream.write_all(&display_power(on)).await?;
                 }
             }
-            bytes = commands.input.recv() => {
+            bytes = input.recv() => {
                 let Some(bytes) = bytes else { return Ok(()) };
                 stream.write_all(&bytes).await?;
+            }
+            request = mcp_text.recv() => {
+                let Some(job) = request else { return Ok(()) };
+                if job.cancel.is_cancelled() || job.sent.is_closed() || !matches!(*status.borrow(), Phase::Streaming) {
+                    continue;
+                }
+                stream.write_all(&job.bytes).await?;
+                let _ = job.sent.send(());
             }
         }
     }
@@ -293,9 +303,9 @@ pub fn decode(
         if let Ok(mut latest) = output.frame.lock() {
             *latest = Some(image);
         }
-        if live {
+        if live && output.visible.load(std::sync::atomic::Ordering::Relaxed) {
             output.ctx.request_repaint();
-        } else {
+        } else if !live {
             live = true;
             output.publish(Phase::Streaming);
         }
@@ -389,6 +399,7 @@ mod tests {
     fn decoder_resumes_at_keyframe_and_rotates() {
         let (status, phase) = watch::channel(Phase::Starting);
         let output = Output {
+            visible: Arc::default(),
             ctx: egui::Context::default(),
             status,
             frame: Arc::new(Mutex::new(None)),
