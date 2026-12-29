@@ -19,7 +19,7 @@
 | [login.rs](src/ui/login.rs), [sidebar.rs](src/ui/sidebar.rs), [workspace.rs](src/ui/workspace.rs), [theme.rs](src/ui/theme.rs) | Экран входа, настройки хоста, вкладки сессий и оформление |
 | [ssh_client.rs](src/network/ssh_client.rs), [files.rs](src/network/files.rs), [monitor.rs](src/network/monitor.rs) | Аутентификация, PTY, SFTP и опрос хостов |
 | [src/network/p2p_agent.rs](src/network/p2p_agent.rs), [protocol.rs](src/network/p2p_agent/protocol.rs), [share.rs](src/network/p2p_agent/share.rs) | Сопряжение по QUIC, закрепление TLS-отпечатка и SFTP в общей папке |
-| [desktop.rs](src/network/p2p_agent/desktop.rs), [native.rs](src/network/p2p_agent/desktop/native.rs), [remote_screen.rs](src/ui/remote_screen.rs) | Поток рабочего стола, захват DXGI, ввод Windows, двусторонний текстовый буфер, вставка PNG и панель просмотра |
+| [desktop.rs](src/network/p2p_agent/desktop.rs), [native.rs](src/network/p2p_agent/desktop/native.rs), [remote_screen.rs](src/ui/remote_screen.rs) | Поток рабочего стола, захват DXGI, ввод Windows, двусторонний текстовый буфер, автовыбор источника Ctrl+V после копирования клавиатурой или мышью, защита вставки текста и PNG от устаревших данных |
 | [android/mod.rs](src/android/mod.rs), [adb.rs](src/android/adb.rs), [transport.rs](src/android/transport.rs), [wireless.rs](src/android/wireless.rs) | Параллельные сеансы Android, USB-каналы, Wi‑Fi-сопряжение и сохранённое доверие |
 | [video.rs](src/android/video.rs), [control.rs](src/android/control.rs), [ui/android.rs](src/ui/android.rs), [wifi.rs](src/ui/android/wifi.rs) | H.264 и восстановление кадров, команды ввода, просмотр и окно сопряжения |
 | [terminal.rs](src/ui/terminal.rs), [file_manager.rs](src/ui/file_manager.rs) | Терминал и компоновка файлового менеджера |

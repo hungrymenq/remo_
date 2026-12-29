@@ -38,7 +38,11 @@ pub(crate) fn clipboard_sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
-pub(super) fn read_copy(after: u32) -> Option<String> {
+fn same_clipboard(expected: u32, current: u32) -> bool {
+    expected != 0 && expected == current
+}
+
+pub(super) fn read_copy(after: u32) -> Option<(u32, String)> {
     if after == 0 {
         return None;
     }
@@ -50,19 +54,18 @@ pub(super) fn read_copy(after: u32) -> Option<String> {
             // Приложение может опубликовать несколько форматов за одно открытие.
             let reader = clipboard.get();
             let sequence = clipboard_sequence();
-            match reader.text() {
-                Ok(text) => {
-                    if sequence == 0
-                        || sequence == after
-                        || Instant::now() >= deadline
-                        || clipboard_sequence() != sequence
-                    {
-                        return None;
-                    }
-                    return copy_text(text);
+            let result = reader.text();
+            // Отложенное формирование текста само может изменить номер.
+            // В этом случае читаем заново, не продлевая исходный таймаут.
+            if sequence != after
+                && same_clipboard(sequence, clipboard_sequence())
+                && Instant::now() < deadline
+            {
+                match result {
+                    Ok(text) => return Some((sequence, copy_text(text)?)),
+                    Err(arboard::Error::ClipboardOccupied) => {}
+                    Err(_) => return None,
                 }
-                Err(arboard::Error::ClipboardOccupied) => {}
-                Err(_) => return None,
             }
         }
         thread::sleep(
@@ -89,7 +92,7 @@ pub(crate) fn write_copy(expected: u32, text: &str) -> Result<u32> {
     // На Windows arboard открывает и удерживает буфер уже при вызове set().
     let writer = clipboard.set().exclude_from_monitoring();
     ensure!(
-        expected != 0 && clipboard_sequence() == expected,
+        same_clipboard(expected, clipboard_sequence()),
         "Содержимое буфера обмена уже изменилось"
     );
     writer
@@ -489,6 +492,11 @@ pub struct Input {
     buttons: HashSet<Button>,
 }
 
+pub(super) enum PasteData<'a> {
+    Text(&'a str),
+    Image(arboard::ImageData<'a>),
+}
+
 impl Input {
     pub fn apply(&mut self, screen: &Source, selected: u16, event: Command) -> Result<()> {
         match event {
@@ -561,32 +569,38 @@ impl Input {
                 }
                 self.without_modifiers(events)?;
             }
-            Command::Paste { text, .. } => self.paste(&text)?,
             _ => {}
         }
         Ok(())
     }
 
-    pub(super) fn paste_image(&self, image: arboard::ImageData<'_>) -> Result<()> {
-        arboard::Clipboard::new()
-            .and_then(|mut clipboard| clipboard.set().exclude_from_monitoring().image(image))
-            .context("Не удалось записать снимок в буфер второго компьютера")?;
-        self.press_paste()
-    }
-
-    fn paste(&self, text: &str) -> Result<()> {
-        arboard::Clipboard::new()
-            .and_then(|mut clipboard| {
-                clipboard
-                    .set()
-                    .exclude_from_monitoring()
+    pub(super) fn set_and_paste(
+        &self,
+        expected: Option<u32>,
+        data: PasteData<'_>,
+    ) -> Result<Option<u32>> {
+        let mut clipboard = arboard::Clipboard::new().context("Буфер обмена Windows недоступен")?;
+        let writer = clipboard.set().exclude_from_monitoring();
+        // Проверяем номер под блокировкой. До Ctrl+V обязательно освобождаем буфер.
+        let written = if expected.is_none_or(|id| same_clipboard(id, clipboard_sequence())) {
+            match data {
+                PasteData::Text(text) => writer
                     .text(windows_lines(text))
-            })
-            .context("Не удалось записать текст в буфер второго компьютера")?;
-        self.press_paste()
+                    .context("Не удалось записать текст в буфер второго компьютера")?,
+                PasteData::Image(image) => writer
+                    .image(image)
+                    .context("Не удалось записать снимок в буфер второго компьютера")?,
+            }
+            Some(clipboard_sequence())
+        } else {
+            drop(writer);
+            None
+        };
+        self.press_paste()?;
+        Ok(written)
     }
 
-    fn press_paste(&self) -> Result<()> {
+    pub(super) fn press_paste(&self) -> Result<()> {
         self.ctrl_shortcut(VK_V)
     }
 
@@ -763,6 +777,15 @@ mod tests {
         jpeg: 95,
         max_bytes: 12 * 1024 * 1024 - 2,
     };
+
+    #[test]
+    fn clipboard_write_requires_a_known_unchanged_sequence() {
+        assert!(same_clipboard(9, 9));
+        assert!(!same_clipboard(9, 10));
+        assert!(!same_clipboard(9, 0));
+        assert!(!same_clipboard(0, 9));
+        assert!(!same_clipboard(0, 0));
+    }
 
     #[test]
     fn copy_text_checks_utf8_bytes_and_normalizes_lines() {

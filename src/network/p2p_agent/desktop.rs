@@ -30,6 +30,8 @@ const PICTURE: u8 = 2;
 const PASTE: u8 = 3;
 const PASTE_PNG: u8 = 4;
 const COPIED: u8 = 5;
+const AUTO_PASTE: u8 = 6;
+const AUTO_PASTE_PNG: u8 = 7;
 const ID_SIZE: usize = size_of::<u64>();
 const MAX_PNG: usize = 16 * 1024 * 1024;
 const LEGACY_FRAME: usize = 4 * 1024 * 1024;
@@ -57,10 +59,18 @@ pub enum Notice {
         #[serde(default)]
         copy_text: bool,
         #[serde(default)]
+        clipboard_changes: bool,
+        #[serde(default)]
         quality_profiles: bool,
     },
     #[serde(skip)]
     Copied(u64, String),
+    ClipboardChanged {
+        revision: u64,
+        // Снимок номера на ПК 1 в момент получения, не передаётся по сети.
+        #[serde(skip)]
+        local_sequence: u32,
+    },
     #[serde(skip)]
     PasteError,
     Status(String),
@@ -85,6 +95,7 @@ pub enum Command {
     },
     Select(u16),
     Control(bool),
+    ControlWithClipboard,
     Move {
         display: u16,
         x: u16,
@@ -114,11 +125,12 @@ pub enum Command {
     Paste {
         text: String,
         clipboard: bool,
+        revision: Option<u64>,
     },
     #[serde(skip)]
-    EncodeImage(Arc<egui::ColorImage>),
+    EncodeImage(Arc<egui::ColorImage>, Option<u64>),
     #[serde(skip)]
-    PastePng(Vec<u8>),
+    PastePng(Vec<u8>, Option<u64>),
     Release,
 }
 
@@ -189,8 +201,8 @@ impl Viewer {
         self.picture.try_lock().ok()?.take()
     }
 
-    pub fn set_visible(&self, visible: bool) {
-        self.visible.store(visible, Ordering::Relaxed);
+    pub fn set_visible(&self, visible: bool) -> bool {
+        self.visible.swap(visible, Ordering::Relaxed) != visible
     }
 
     pub fn send(&self, command: Command) -> bool {
@@ -226,18 +238,22 @@ async fn view(
     let send = async {
         while let Some(command) = commands.recv().await {
             match command {
-                Command::EncodeImage(image) => {
+                Command::EncodeImage(image, revision) => {
                     match tokio::task::spawn_blocking(move || encode_png(&image)).await? {
-                        Ok(bytes) => write_packet(&mut output, PASTE_PNG, &bytes).await?,
+                        Ok(bytes) => write_paste(&mut output, PASTE_PNG, revision, &bytes).await?,
                         Err(_) => {
                             let _ = notices.send(Notice::PasteError);
                             gui.request_repaint();
                         }
                     }
                 }
-                Command::Paste { text, clipboard } => {
+                Command::Paste {
+                    text,
+                    clipboard,
+                    revision,
+                } => {
                     if clipboard {
-                        write_packet(&mut output, PASTE, text.as_bytes()).await?;
+                        write_paste(&mut output, PASTE, revision, text.as_bytes()).await?;
                     } else {
                         let mut remaining = text.as_str();
                         while !remaining.is_empty() {
@@ -265,7 +281,10 @@ async fn view(
                         bytes.len() <= MAX_MESSAGE,
                         "Сообщение рабочего стола слишком велико"
                     );
-                    let notice: Notice = serde_json::from_slice(&bytes)?;
+                    let mut notice: Notice = serde_json::from_slice(&bytes)?;
+                    if let Notice::ClipboardChanged { local_sequence, .. } = &mut notice {
+                        *local_sequence = clipboard_sequence();
+                    }
                     match notice {
                         Notice::Status(text) => Picture::Paused(text),
                         notice => {
@@ -330,19 +349,22 @@ struct CopyRequest {
     last_write: Option<(u32, [u8; 32])>,
 }
 
+#[derive(Clone)]
+struct CopyReply {
+    sequence: u32,
+    packet: Vec<u8>,
+}
+
 async fn read_copies(
     mut requests: watch::Receiver<Option<CopyRequest>>,
-    replies: watch::Sender<Option<Vec<u8>>>,
+    replies: watch::Sender<Option<CopyReply>>,
 ) {
     while requests.changed().await.is_ok() {
         let Some(request) = *requests.borrow_and_update() else {
             continue;
         };
-        let Ok(Some((sequence, text))) = tokio::task::spawn_blocking(move || {
-            let text = native::read_copy(request.after)?;
-            Some((clipboard_sequence(), text))
-        })
-        .await
+        let Ok(Some((sequence, text))) =
+            tokio::task::spawn_blocking(move || native::read_copy(request.after)).await
         else {
             continue;
         };
@@ -353,7 +375,7 @@ async fn read_copies(
         }
         let mut packet = request.id.to_be_bytes().to_vec();
         packet.extend_from_slice(text.as_bytes());
-        replies.send_replace(Some(packet));
+        replies.send_replace(Some(CopyReply { sequence, packet }));
     }
 }
 
@@ -514,6 +536,79 @@ fn profile(mode: Option<DesktopQuality>, level: usize) -> Quality {
     }
 }
 
+// Номер Windows остаётся на ПК 2. В сеть уходит только счётчик изменений
+// данного сеанса, без форматов, содержимого или хеша буфера.
+#[derive(Default)]
+struct ClipboardTracker {
+    sequence: Option<u32>,
+    revision: u64,
+}
+
+impl ClipboardTracker {
+    fn check(
+        &mut self,
+        confirmed: &watch::Receiver<Option<CopyReply>>,
+        changed: &watch::Sender<Option<u64>>,
+    ) {
+        if self.sequence.is_none() {
+            return;
+        }
+        let copied = confirmed.borrow().as_ref().map(|copy| copy.sequence);
+        if let Some(revision) = self.observe(clipboard_sequence(), copied) {
+            changed.send_replace(Some(revision));
+        }
+    }
+
+    fn observe(&mut self, sequence: u32, copied: Option<u32>) -> Option<u64> {
+        let previous = self.sequence?;
+        if sequence == 0 || sequence == previous {
+            return None;
+        }
+        self.sequence = Some(sequence);
+        // Ответ Ctrl+C уже указывает источник. Повторное уведомление через
+        // 75 мс могло бы отменить более свежее копирование на основном ПК.
+        if copied == Some(sequence) {
+            return None;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        Some(self.revision)
+    }
+
+    fn expected(&self, revision: u64) -> Option<u32> {
+        self.sequence
+            .filter(|&s| s != 0 && self.revision == revision)
+    }
+
+    fn recorded_write(&mut self, sequence: u32) {
+        if self.sequence.is_some() {
+            self.sequence = Some(sequence);
+        }
+    }
+
+    fn paste(
+        &mut self,
+        keys: &native::Input,
+        revision: Option<u64>,
+        data: native::PasteData<'_>,
+    ) -> Result<Option<u32>> {
+        let expected = match revision {
+            Some(id) => {
+                let Some(sequence) = self.expected(id) else {
+                    keys.press_paste()?;
+                    return Ok(None);
+                };
+                Some(sequence)
+            }
+            None => None,
+        };
+        let written = keys.set_and_paste(expected, data)?;
+        if let Some(sequence) = written {
+            self.recorded_write(sequence);
+        }
+        Ok(written)
+    }
+}
+
 async fn transmit(
     mut input: RecvStream,
     output: &mut SendStream,
@@ -531,6 +626,7 @@ async fn transmit(
         clipboard: true,
         clipboard_png: true,
         copy_text: control,
+        clipboard_changes: control,
         quality_profiles: true,
     };
     write_json(output, &ready).await?;
@@ -548,16 +644,39 @@ async fn transmit(
 
     let mut keys = native::Input::default();
     let (requests, pending) = watch::channel(None::<CopyRequest>);
-    let (responses, mut replies) = watch::channel(None::<Vec<u8>>);
+    let (responses, mut replies) = watch::channel(None::<CopyReply>);
+    let confirmed = replies.clone();
+    let (changed_clipboard, mut revisions) = watch::channel(None::<u64>);
     let current = requests.subscribe();
     let receive = async {
         let mut last_write = None;
+        let mut tracker = ClipboardTracker::default();
+        let mut poll = tokio::time::interval(Duration::from_millis(75));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut enabled = false;
         let mut display = 0_u16;
         let mut input_failed = false;
         loop {
-            let (kind, bytes) =
-                packet(&mut input, if enabled { MAX_PNG } else { MAX_PASTE }).await?;
+            // Таймер не должен обрывать чтение уже начатого пакета QUIC.
+            let receiving = packet(
+                &mut input,
+                if enabled {
+                    MAX_PNG + ID_SIZE
+                } else {
+                    MAX_PASTE
+                },
+            );
+            tokio::pin!(receiving);
+            let (kind, bytes) = loop {
+                tokio::select! {
+                    result = &mut receiving => break result?,
+                    _ = poll.tick(), if tracker.sequence.is_some() => {
+                        if matches!(*clock.borrow(), Some(Capture::Picture { .. })) {
+                            tracker.check(&confirmed, &changed_clipboard);
+                        }
+                    }
+                }
+            };
             let command = read_command(kind, bytes)?;
             let outcome = match command {
                 Command::Quality(mode) => {
@@ -577,8 +696,16 @@ async fn transmit(
                     selection.send_replace(index);
                     continue;
                 }
-                Command::Control(on) => {
-                    enabled = on && control;
+                Command::Control(_) | Command::ControlWithClipboard => {
+                    enabled = control && !matches!(command, Command::Control(false));
+                    let track = enabled && matches!(command, Command::ControlWithClipboard);
+                    tracker = ClipboardTracker {
+                        sequence: track.then(clipboard_sequence),
+                        revision: 0,
+                    };
+                    // Подтвердить начало нового периода управления после всех
+                    // уведомлений, уже отправленных для предыдущего периода.
+                    changed_clipboard.send_replace(track.then_some(0));
                     if !enabled {
                         requests.send_replace(None);
                         keys.release();
@@ -604,19 +731,25 @@ async fn transmit(
                                 }));
                             })
                         }
-                        Command::PastePng(bytes) => {
+                        Command::PastePng(bytes, revision) => {
                             requests.send_replace(None);
+                            tracker.check(&confirmed, &changed_clipboard);
                             match tokio::task::spawn_blocking(move || decode_png(bytes)).await? {
-                                Ok(image) => keys.paste_image(image),
+                                Ok(image) => tracker
+                                    .paste(&keys, revision, native::PasteData::Image(image))
+                                    .map(|_| ()),
                                 Err(error) => Err(error),
                             }
                         }
-                        Command::Paste { ref text, .. } => {
+                        Command::Paste { text, revision, .. } => {
                             requests.send_replace(None);
-                            let hash = text_hash(text);
-                            keys.apply(&screens[usize::from(display)], display, event)
-                                .map(|()| {
-                                    last_write = Some((clipboard_sequence(), hash));
+                            tracker.check(&confirmed, &changed_clipboard);
+                            tracker
+                                .paste(&keys, revision, native::PasteData::Text(&text))
+                                .map(|written| {
+                                    if let Some(sequence) = written {
+                                        last_write = Some((sequence, text_hash(&text)));
+                                    }
                                 })
                         }
                         event => keys.apply(&screens[usize::from(display)], display, event),
@@ -642,6 +775,7 @@ async fn transmit(
         let mut slow = 0;
         loop {
             tokio::select! {
+                biased;
                 changed = changes.changed() => {
                     if changed.is_err() { break }
                     mode = *changes.borrow_and_update();
@@ -651,16 +785,24 @@ async fn transmit(
                     quality.send_replace(profile(mode, level));
                     continue;
                 }
-                changed = frames.changed() => if changed.is_err() { break },
-                changed = replies.changed() => {
+                changed = revisions.changed() => {
                     if changed.is_err() { break }
-                    let Some(bytes) = replies.borrow_and_update().clone() else { continue };
-                    if current.borrow().is_some_and(|copy| bytes.starts_with(&copy.id.to_be_bytes()))
-                        && matches!(*frames.borrow(), Some(Capture::Picture { .. })) {
-                        write_packet(output, COPIED, &bytes).await?;
+                    let revision = *revisions.borrow_and_update();
+                    if let Some(revision) = revision {
+                        write_json(output, &Notice::ClipboardChanged {revision, local_sequence: 0}).await?;
                     }
                     continue;
                 }
+                changed = replies.changed() => {
+                    if changed.is_err() { break }
+                    let Some(reply) = replies.borrow_and_update().clone() else { continue };
+                    if current.borrow().is_some_and(|copy| reply.packet.starts_with(&copy.id.to_be_bytes()))
+                        && matches!(*frames.borrow(), Some(Capture::Picture { .. })) {
+                        write_packet(output, COPIED, &reply.packet).await?;
+                    }
+                    continue;
+                }
+                changed = frames.changed() => if changed.is_err() { break },
             }
             let frame = frames.borrow_and_update().clone();
             match frame {
@@ -737,6 +879,8 @@ fn packet_limit(kind: u8) -> usize {
         PASTE => MAX_PASTE,
         PICTURE => MAX_FRAME,
         PASTE_PNG => MAX_PNG,
+        AUTO_PASTE => MAX_PASTE + ID_SIZE,
+        AUTO_PASTE_PNG => MAX_PNG + ID_SIZE,
         COPIED => MAX_PASTE + ID_SIZE,
         _ => 0,
     }
@@ -752,13 +896,49 @@ async fn header(output: &mut SendStream, kind: u8, len: usize) -> Result<()> {
     Ok(())
 }
 
-fn read_command(kind: u8, bytes: Vec<u8>) -> Result<Command> {
+async fn write_paste(
+    output: &mut SendStream,
+    kind: u8,
+    revision: Option<u64>,
+    data: &[u8],
+) -> Result<()> {
+    let Some(revision) = revision else {
+        return write_packet(output, kind, data).await;
+    };
+    let kind = if kind == PASTE {
+        AUTO_PASTE
+    } else {
+        AUTO_PASTE_PNG
+    };
+    timeout(TIMEOUT, async {
+        header(output, kind, ID_SIZE + data.len()).await?;
+        output.write_all(&revision.to_be_bytes()).await?;
+        output.write_all(data).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("Не удалось передать вставку")?
+}
+
+fn read_command(kind: u8, mut bytes: Vec<u8>) -> Result<Command> {
+    let (kind, revision) = if matches!(kind, AUTO_PASTE | AUTO_PASTE_PNG) {
+        ensure!(bytes.len() > ID_SIZE, "Пустой пакет вставки");
+        let revision = u64::from_be_bytes(bytes[..ID_SIZE].try_into()?);
+        bytes.drain(..ID_SIZE);
+        (
+            if kind == AUTO_PASTE { PASTE } else { PASTE_PNG },
+            Some(revision),
+        )
+    } else {
+        (kind, None)
+    };
     match kind {
         MESSAGE if bytes.len() <= MAX_MESSAGE => Ok(serde_json::from_slice(&bytes)?),
-        PASTE_PNG if (1..=MAX_PNG).contains(&bytes.len()) => Ok(Command::PastePng(bytes)),
+        PASTE_PNG if (1..=MAX_PNG).contains(&bytes.len()) => Ok(Command::PastePng(bytes, revision)),
         PASTE if (1..=MAX_PASTE).contains(&bytes.len()) => Ok(Command::Paste {
             text: String::from_utf8(bytes)?,
             clipboard: true,
+            revision,
         }),
         _ => bail!("Некорректная команда рабочего стола"),
     }
@@ -859,7 +1039,7 @@ mod tests {
     fn screenshot_preserves_pixels_and_rejects_invalid_data() -> Result<()> {
         let pixels = [255, 0, 0, 255, 0, 17, 240, 255];
         let image = egui::ColorImage::from_rgba_unmultiplied([2, 1], &pixels);
-        let Command::PastePng(png) = read_command(PASTE_PNG, encode_png(&image)?)? else {
+        let Command::PastePng(png, None) = read_command(PASTE_PNG, encode_png(&image)?)? else {
             bail!("Ожидался снимок");
         };
         let result = decode_png(png)?;
@@ -881,6 +1061,7 @@ mod tests {
         let Command::Paste {
             text: decoded,
             clipboard: true,
+            revision: None,
         } = read_command(PASTE, text.clone().into_bytes())?
         else {
             bail!("Ожидался пакет вставки");
@@ -889,6 +1070,58 @@ mod tests {
         assert!(read_command(PASTE, vec![b'a'; MAX_PASTE + 1]).is_err());
         assert!(read_command(PASTE, vec![255]).is_err());
         assert!(read_command(MESSAGE, vec![b'a'; MAX_MESSAGE + 1]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_remote_changes_advance_the_session_revision() {
+        let mut tracker = ClipboardTracker::default();
+        assert_eq!(tracker.observe(12, None), None);
+        assert_eq!(tracker.expected(0), None);
+        tracker.sequence = Some(12);
+        assert_eq!(tracker.observe(12, None), None);
+        assert_eq!(tracker.observe(0, None), None);
+        assert_eq!(tracker.expected(0), Some(12));
+        assert_eq!(tracker.observe(14, None), Some(1));
+        assert_eq!(tracker.expected(0), None);
+        assert_eq!(tracker.expected(1), Some(14));
+        tracker.recorded_write(18);
+        assert_eq!(tracker.observe(18, None), None);
+        assert_eq!(tracker.expected(1), Some(18));
+        assert_eq!(tracker.observe(19, Some(19)), None);
+        assert_eq!(tracker.expected(1), Some(19));
+        assert_eq!(tracker.observe(20, Some(19)), Some(2));
+        assert_eq!(tracker.expected(1), None);
+    }
+
+    #[test]
+    fn clipboard_notifications_contain_no_local_sequence_or_text() -> Result<()> {
+        let bytes = serde_json::to_vec(&Notice::ClipboardChanged {
+            revision: 8,
+            local_sequence: 9987,
+        })?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes)?,
+            serde_json::json!({"ClipboardChanged": {"revision": 8}})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_pastes_keep_the_revision_and_payload_limits() -> Result<()> {
+        let revision = 25_u64.to_be_bytes();
+        let bytes = [revision.as_slice(), "Проверка".as_bytes()].concat();
+        assert!(
+            matches!(read_command(AUTO_PASTE, bytes)?, Command::Paste {text, revision: Some(25), ..} if text == "Проверка")
+        );
+        let bytes = [revision.as_slice(), &[5, 9]].concat();
+        assert!(
+            matches!(read_command(AUTO_PASTE_PNG, bytes)?, Command::PastePng(data, Some(25)) if data == [5, 9])
+        );
+        assert!(read_command(AUTO_PASTE_PNG, revision.to_vec()).is_err());
+        assert!(read_command(AUTO_PASTE, vec![0; ID_SIZE - 1]).is_err());
+        assert!(read_command(AUTO_PASTE, vec![0; ID_SIZE + MAX_PASTE + 1]).is_err());
+        assert_eq!(packet_limit(AUTO_PASTE_PNG), MAX_PNG + ID_SIZE);
         Ok(())
     }
 
@@ -902,6 +1135,7 @@ mod tests {
                 clipboard: false,
                 clipboard_png: false,
                 copy_text: false,
+                clipboard_changes: false,
                 quality_profiles: false,
                 ..
             }
